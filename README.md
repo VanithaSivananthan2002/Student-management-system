@@ -1,6 +1,7 @@
 # FaceTrack – Smart Student Finder & Management System
 
 Modern AI-ready student identification, batch scheduling, attendance tracking, and Sri Lankan Rupee (`LKR` / `Rs.`) tuition payment management platform built with **Next.js 15**, **TypeScript**, **Tailwind CSS**, and **MongoDB Atlas (Mongoose)**.
+website link:https://studentfacetracksystem.vercel.app/
 
 ## Default Staff Accounts (Auto-Seeded on First Login)
 
