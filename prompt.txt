@@ -1,0 +1,462 @@
+# Project: FaceTrack – AI-Based Student Identification and Management System
+
+Act as a professional full-stack developer, AI engineer, and UI/UX designer.
+
+Develop a complete, modern, responsive web application called **FaceTrack – Smart Student Finder**.
+
+## 1. Project Objective
+
+The purpose of this website is to help teachers and tuition class administrators identify students when they come to class.
+
+Sometimes teachers forget students' names, batches, or payment details. The teacher should be able to open the website, use the camera to capture the student's face, and immediately retrieve the student's registered information.
+
+The system must identify students using facial recognition, not ID cards, QR codes, or student cards.
+
+The system should display the matched student's:
+
+- Full name
+- Student ID
+- Batch
+- Course
+- NIC number
+- Phone number
+- Total course fee
+- Total amount paid
+- Remaining payment balance
+- Payment status
+
+## 2. Technology Stack
+
+Use the following technologies:
+
+Frontend:
+- Next.js with React
+- TypeScript
+- Tailwind CSS
+- shadcn/ui components
+- Lucide React icons
+
+Backend:
+- Next.js API routes or Node.js with Express
+- REST API architecture
+
+Database:
+- MongoDB Atlas
+- Mongoose
+
+AI and Face Recognition:
+- Python
+- FastAPI
+- OpenCV
+- A pretrained face recognition model such as FaceNet or InsightFace
+
+Camera:
+- Browser MediaDevices API
+- Webcam and mobile camera support
+
+Authentication:
+- Secure admin and staff login
+- Role-based access control
+
+## 3. Website Design
+
+Create a professional, modern, clean dashboard design.
+
+Design requirements:
+- Elegant educational management dashboard
+- Modern SaaS-style interface
+- Responsive for desktop, tablet, and mobile
+- Sidebar navigation on desktop
+- Mobile-friendly navigation
+- Light theme with a clean white background
+- Professional blue, indigo, and neutral color palette
+- Rounded cards and subtle shadows
+- Beautiful tables and charts
+- Smooth transitions and hover effects
+- Clear typography and consistent spacing
+
+Do not create a basic or outdated admin dashboard.
+
+The design should look like a professional commercial student management product.
+
+## 4. Main Dashboard
+
+Create a dashboard displaying:
+
+- Total registered students
+- Active students
+- Total batches
+- Total course fees
+- Total payments collected
+- Outstanding payments
+- Recently identified students
+- Recent payment transactions
+
+Add charts showing:
+- Monthly payment collection
+- Students per batch
+- Paid versus unpaid students
+
+All dashboard statistics must be calculated from the actual database.
+
+## 5. Face Recognition Student Finder
+
+This is the main and most important feature of the website.
+
+Create a dedicated page called **Identify Student**.
+
+The page must include:
+
+- Live camera preview
+- Start camera button
+- Capture face button
+- Switch front and rear camera on mobile
+- Camera permission handling
+- Capture image preview
+- Retake image option
+- Identify student button
+- Loading animation while processing
+- Recognition result display
+
+### Face recognition workflow
+
+1. Admin opens the Identify Student page.
+2. The website requests camera permission.
+3. The camera starts.
+4. Admin captures the student's face.
+5. The captured image is sent securely to the Python FastAPI face recognition service.
+6. The service detects the face and generates a face embedding.
+7. Compare the embedding with registered student face embeddings.
+8. Find the best matching student.
+9. Return the student ID and match confidence.
+10. Fetch the student's information from MongoDB.
+11. Display the student profile.
+
+If no reliable match is found, display:
+
+"No matching student found. Please try again or search manually."
+
+Do not randomly select a student.
+
+Do not display a student profile if the recognition confidence is below the configured threshold.
+
+The recognition threshold must be configurable and tested using real validation data.
+
+If multiple faces are detected, ask the admin to capture only one student's face.
+
+## 6. Student Registration
+
+Create a Student Registration page.
+
+The form should include:
+
+- Full name
+- NIC number
+- Phone number
+- Address
+- Course
+- Batch
+- Registration date
+- Total course fee
+- Initial payment
+- Student status
+
+Add a face registration section.
+
+The admin should be able to:
+
+1. Enter student details.
+2. Open the camera.
+3. Capture the student's face.
+4. Capture several images with different angles and lighting.
+5. Preview and retake images.
+6. Generate face embeddings using the AI service.
+7. Save the student details and face embeddings.
+
+Allow the admin to edit student information and update face registration later.
+
+Detect duplicate NIC numbers and duplicate student registrations.
+
+## 7. Student Management
+
+Create a complete student management page.
+
+Features:
+- View all students
+- Search by name
+- Search by NIC
+- Search by student ID
+- Filter by batch
+- Filter by course
+- Filter by payment status
+- View student profile
+- Edit student details
+- Deactivate student
+- Delete student with confirmation
+
+Create a detailed Student Profile page.
+
+The profile must display:
+- Student information
+- Registered face image, if permitted
+- Batch and course details
+- Payment summary
+- Payment history
+- Attendance history
+- Edit profile button
+
+Mask NIC numbers by default and allow authorized staff to reveal them.
+
+## 8. Batch Management
+
+Create a Batch Management module.
+
+Features:
+- Create batch
+- Edit batch
+- Delete batch with confirmation
+- Assign students to batches
+- View students in a batch
+- Set course fee
+- Set batch schedule
+- Set batch start date
+- Set batch status
+
+Display the number of students in each batch.
+
+## 9. Payment Management
+
+Create a Payment Management module.
+
+Each student can make multiple payments.
+
+Store:
+- Student ID
+- Payment amount
+- Payment date
+- Payment method
+- Receipt number
+- Payment description
+
+Payment methods:
+- Cash
+- Bank transfer
+- Online payment
+- Other
+
+Calculate:
+
+Total Paid = Sum of all successful student payments
+
+Remaining Balance = Total Course Fee - Total Paid
+
+Payment status:
+- Paid
+- Partially Paid
+- Unpaid
+- Overpaid
+
+Features:
+- Add payment
+- Edit payment with audit history
+- View payment history
+- Search payments
+- Filter by batch
+- Filter by date
+- Generate printable payment receipt
+- Download payment report
+
+Use Sri Lankan currency (LKR / Rs.).
+
+## 10. Attendance and Identification History
+
+When a student is successfully identified, allow the admin to mark attendance.
+
+Do not automatically mark attendance unless the admin confirms it.
+
+Store:
+- Student ID
+- Batch ID
+- Date
+- Time
+- Attendance status
+- Recorded by
+
+Prevent duplicate attendance records for the same student and batch session.
+
+Create an identification history page showing:
+- Student name
+- Batch
+- Date and time
+- Identification result
+- Attendance status
+
+## 11. Database Models
+
+Create properly structured MongoDB models:
+
+User:
+- name
+- email
+- passwordHash
+- role
+- createdAt
+
+Student:
+- studentId
+- fullName
+- nic
+- phone
+- address
+- course
+- batchId
+- registrationDate
+- totalCourseFee
+- faceEmbedding
+- studentStatus
+- createdAt
+- updatedAt
+
+Batch:
+- batchName
+- courseName
+- courseFee
+- startDate
+- schedule
+- status
+
+Payment:
+- studentId
+- amount
+- paymentDate
+- paymentMethod
+- receiptNumber
+- description
+- createdBy
+
+Attendance:
+- studentId
+- batchId
+- date
+- time
+- status
+- recordedBy
+
+IdentificationLog:
+- studentId
+- identifiedAt
+- confidenceScore
+- performedBy
+
+Use proper MongoDB references and indexes.
+
+Do not store calculated payment balances as the only source of truth. Calculate balances from payment records or maintain them safely with transactions.
+
+## 12. API Development
+
+Create clean and secure API endpoints.
+
+Examples:
+
+POST /api/auth/login
+
+GET /api/students
+
+POST /api/students
+
+GET /api/students/:id
+
+PUT /api/students/:id
+
+DELETE /api/students/:id
+
+POST /api/students/register-face
+
+POST /api/face/identify
+
+GET /api/batches
+
+POST /api/batches
+
+GET /api/payments
+
+POST /api/payments
+
+GET /api/students/:id/payments
+
+POST /api/attendance
+
+GET /api/dashboard/statistics
+
+Create proper validation, error handling, loading states, and success messages.
+
+## 13. Security and Privacy
+
+This application processes sensitive student information and biometric face data.
+
+Implement:
+
+- Secure authentication
+- Role-based permissions
+- Password hashing
+- HTTPS deployment
+- Input validation
+- API rate limiting
+- Secure environment variables
+- Protection against unauthorized access
+- Audit logs for sensitive actions
+- NIC masking
+- Restricted access to face embeddings
+- Consent and face data deletion workflow
+
+Do not expose face embeddings in normal API responses.
+
+Do not store face images unnecessarily.
+
+Provide a manual student search alternative for students who do not consent to face recognition.
+
+## 14. Development Requirements
+
+Before starting:
+
+1. Inspect the existing project folder.
+2. Identify the existing framework and dependencies.
+3. Do not overwrite existing working code unnecessarily.
+4. Create a clear project structure.
+5. Build the frontend and backend properly.
+6. Connect MongoDB Atlas using environment variables.
+7. Create the Python face recognition service.
+8. Connect the frontend, backend, database, and AI service.
+9. Implement real functionality, not just UI mockups.
+10. Test all major features.
+
+Create an attractive dashboard with realistic demo data for development, but clearly separate demo data from real student records.
+
+Do not use fake face recognition that randomly returns a student.
+
+Do not hardcode student profiles or payment statistics.
+
+## 15. Final Deliverables
+
+Provide:
+
+- Complete working source code
+- Proper folder structure
+- MongoDB models
+- API routes
+- Python face recognition service
+- Frontend pages and components
+- `.env.example`
+- `requirements.txt`
+- Installation instructions
+- Local development instructions
+- MongoDB Atlas setup instructions
+- Face recognition setup instructions
+- Deployment instructions
+
+Build the project step by step and ensure the website runs successfully.
+
+Start by creating the project structure and the complete responsive UI. Then implement the database, authentication, student registration, face recognition, and payment management.
+
+The final result must be a fully functional student identification and management website, not just a frontend design.
+     
