@@ -13,10 +13,14 @@ function getJwtSecretKey(): Uint8Array {
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
 
-  // Allow public auth endpoints and login page
+  // Allow public Home page (/), auth pages, auth APIs, favicon/icon, and public images
   if (
+    pathname === "/" ||
     pathname.startsWith("/login") ||
+    pathname.startsWith("/register") ||
     pathname.startsWith("/api/auth/") ||
+    pathname.startsWith("/images/") ||
+    pathname.startsWith("/icon") ||
     pathname.startsWith("/_next") ||
     pathname === "/favicon.ico"
   ) {
@@ -50,5 +54,5 @@ export async function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|images/|icon).*)"],
 };

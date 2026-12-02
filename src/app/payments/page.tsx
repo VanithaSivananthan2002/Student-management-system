@@ -772,13 +772,20 @@ export default function PaymentManagementPage() {
           <div className="space-y-5">
             <div className="rounded-2xl border border-slate-200 p-6 space-y-4 bg-white">
               <div className="flex items-start justify-between border-b border-slate-200 pb-4">
-                <div>
-                  <h4 className="text-base font-bold text-slate-900">
-                    FaceTrack Academy Institute
-                  </h4>
-                  <p className="text-xs text-slate-500">
-                    Official Student Payment Receipt · Sri Lanka
-                  </p>
+                <div className="flex items-center gap-3">
+                  <img
+                    src="/images/facetrack-logo.png"
+                    alt="FaceTrack Logo"
+                    className="h-10 w-10 object-contain"
+                  />
+                  <div>
+                    <h4 className="text-base font-bold text-slate-900">
+                      FaceTrack Academy Institute
+                    </h4>
+                    <p className="text-xs text-slate-500">
+                      Official Student Payment Receipt · Sri Lanka
+                    </p>
+                  </div>
                 </div>
                 <div className="text-right">
                   <span className="rounded-lg bg-indigo-50 px-2.5 py-1 font-mono text-xs font-bold text-indigo-700">

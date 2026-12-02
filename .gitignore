@@ -26,3 +26,8 @@ yarn-error.log*
 # TypeScript
 *.tsbuildinfo
 next-env.d.ts
+
+# Python AI Service Cache
+ai-service/.keras/
+ai-service/__pycache__/
+*.pyc

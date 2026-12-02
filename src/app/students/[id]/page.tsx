@@ -8,6 +8,7 @@ import {
   BookOpen,
   Calendar,
   CreditCard,
+  Crop,
   Edit3,
   Eye,
   EyeOff,
@@ -28,6 +29,7 @@ import {
 } from "@/lib/utils";
 import { PaymentStatusBadge, StudentStatusBadge } from "@/components/ui/Badge";
 import { Modal } from "@/components/ui/Modal";
+import { FacePhotoAlignerModal } from "@/components/ui/FacePhotoAlignerModal";
 import { PaymentMethod } from "@/types";
 
 export default function StudentProfilePage() {
@@ -79,6 +81,8 @@ export default function StudentProfilePage() {
   const [uploadedPreview, setUploadedPreview] = useState<string | undefined>(
     undefined
   );
+  const [rawProfileFace, setRawProfileFace] = useState<string | null>(null);
+  const [profileAlignOpen, setProfileAlignOpen] = useState(false);
 
   if (!student) {
     return (
@@ -150,11 +154,13 @@ export default function StudentProfilePage() {
 
   const handleFaceUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
-        setUploadedPreview(reader.result);
+        setRawProfileFace(reader.result);
+        setProfileAlignOpen(true);
       }
     };
     reader.readAsDataURL(file);
@@ -733,11 +739,24 @@ export default function StudentProfilePage() {
       >
         <div className="space-y-4">
           {uploadedPreview && (
-            <img
-              src={uploadedPreview}
-              alt="New face sample"
-              className="h-48 w-full rounded-xl object-cover border border-slate-200"
-            />
+            <div className="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-950">
+              <img
+                src={uploadedPreview}
+                alt="Aligned face sample"
+                className="mx-auto h-56 w-56 object-contain"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setRawProfileFace(uploadedPreview);
+                  setProfileAlignOpen(true);
+                }}
+                className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-600"
+              >
+                <Crop className="h-3.5 w-3.5" />
+                Re-Align
+              </button>
+            </div>
           )}
           <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-indigo-200 bg-indigo-50/40 p-6 text-center hover:bg-indigo-50">
             <Upload className="h-6 w-6 text-indigo-600" />
@@ -761,17 +780,31 @@ export default function StudentProfilePage() {
             </button>
             <button
               type="button"
+              disabled={!uploadedPreview}
               onClick={async () => {
-                await updateStudentFaceData(student.id, 4, uploadedPreview);
+                await updateStudentFaceData(student.id, 1, uploadedPreview, [
+                  uploadedPreview!,
+                ]);
                 setFaceModalOpen(false);
               }}
-              className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+              className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
             >
-              Save Face Enrollment
+              Save Aligned Face Enrollment
             </button>
           </div>
         </div>
       </Modal>
+
+      <FacePhotoAlignerModal
+        open={profileAlignOpen}
+        rawImage={rawProfileFace}
+        onClose={() => setProfileAlignOpen(false)}
+        onConfirmAligned={(alignedUrl) => {
+          setUploadedPreview(alignedUrl);
+          setProfileAlignOpen(false);
+        }}
+        title="Align Student Profile Face Photo"
+      />
     </div>
   );
 }

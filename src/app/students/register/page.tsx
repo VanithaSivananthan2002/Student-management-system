@@ -8,6 +8,7 @@ import {
   Camera,
   CameraOff,
   CheckCircle2,
+  Crop,
   FlipHorizontal,
   ScanFace,
   ShieldCheck,
@@ -17,6 +18,7 @@ import {
 } from "lucide-react";
 import { useFaceTrack } from "@/context/FaceTrackContext";
 import { formatLKR, validateSriLankanNIC } from "@/lib/utils";
+import { FacePhotoAlignerModal } from "@/components/ui/FacePhotoAlignerModal";
 import { FaceCaptureSample, PaymentMethod } from "@/types";
 
 const ANGLE_PRESETS = [
@@ -56,6 +58,9 @@ export default function StudentRegistrationPage() {
   const [cameraActive, setCameraActive] = useState(false);
   const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [rawSampleToAlign, setRawSampleToAlign] = useState<string | null>(null);
+  const [editingCaptureId, setEditingCaptureId] = useState<string | null>(null);
+  const [alignModalOpen, setAlignModalOpen] = useState(false);
 
   // Submission states
   const [submitting, setSubmitting] = useState(false);
@@ -144,7 +149,30 @@ export default function StudentRegistrationPage() {
     return () => stopCamera();
   }, [stopCamera]);
 
-  const handleCaptureSample = () => {
+  const addAlignedSample = (alignedDataUrl: string) => {
+    if (editingCaptureId) {
+      setCaptures((prev) =>
+        prev.map((c) =>
+          c.id === editingCaptureId ? { ...c, dataUrl: alignedDataUrl } : c
+        )
+      );
+      setEditingCaptureId(null);
+      return;
+    }
+    const nextAngle =
+      ANGLE_PRESETS[captures.length] ?? `Angle Sample #${captures.length + 1}`;
+    setCaptures((prev) => [
+      ...prev,
+      {
+        id: `cap-${Date.now()}`,
+        angleLabel: nextAngle,
+        dataUrl: alignedDataUrl,
+        capturedAt: new Date().toLocaleTimeString(),
+      },
+    ]);
+  };
+
+  const handleCaptureSample = async () => {
     if (!videoRef.current || !canvasRef.current) return;
     const video = videoRef.current;
     const canvas = canvasRef.current;
@@ -153,38 +181,41 @@ export default function StudentRegistrationPage() {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.9);
-    const nextAngle =
-      ANGLE_PRESETS[captures.length] ?? `Angle Sample #${captures.length + 1}`;
-    setCaptures((prev) => [
-      ...prev,
-      {
-        id: `cap-${Date.now()}`,
-        angleLabel: nextAngle,
-        dataUrl,
-        capturedAt: new Date().toLocaleTimeString(),
-      },
-    ]);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
+
+    // Automatically check face alignment & auto-center webcam capture
+    try {
+      const res = await fetch("/api/face/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image: dataUrl, autoAlign: true }),
+      });
+      const vData = await res.json();
+      if (vData.aligned && vData.alignedImage) {
+        setEditingCaptureId(null);
+        addAlignedSample(vData.alignedImage);
+        return;
+      }
+      // If misaligned / tilted / multiple faces, open interactive aligner modal
+      setEditingCaptureId(null);
+      setRawSampleToAlign(dataUrl);
+      setAlignModalOpen(true);
+      return;
+    } catch {
+      addAlignedSample(dataUrl);
+    }
   };
 
   const handleUploadSample = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
-        const nextAngle =
-          ANGLE_PRESETS[captures.length] ??
-          `Angle Sample #${captures.length + 1}`;
-        setCaptures((prev) => [
-          ...prev,
-          {
-            id: `cap-${Date.now()}`,
-            angleLabel: nextAngle,
-            dataUrl: reader.result as string,
-            capturedAt: new Date().toLocaleTimeString(),
-          },
-        ]);
+        setEditingCaptureId(null);
+        setRawSampleToAlign(reader.result);
+        setAlignModalOpen(true);
       }
     };
     reader.readAsDataURL(file);
@@ -597,9 +628,16 @@ export default function StudentRegistrationPage() {
                     </div>
                   )}
                   {cameraActive && (
-                    <div className="absolute bottom-3 inset-x-3 rounded-lg bg-slate-900/75 px-3 py-1.5 text-center text-[11px] font-medium text-white backdrop-blur-sm">
-                      Next angle: <strong>{nextRecommendedAngle}</strong>
-                    </div>
+                    <>
+                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                        <div className="relative h-48 w-36 rounded-[999px] border-2 border-dashed border-indigo-400/85 shadow-[0_0_0_9999px_rgba(15,23,42,0.32)]">
+                          <div className="absolute top-[38%] left-2.5 right-2.5 border-t border-indigo-300/60" />
+                        </div>
+                      </div>
+                      <div className="absolute bottom-3 inset-x-3 rounded-lg bg-slate-900/75 px-3 py-1.5 text-center text-[11px] font-medium text-white backdrop-blur-sm">
+                        Align eyes on line · Next: <strong>{nextRecommendedAngle}</strong>
+                      </div>
+                    </>
                   )}
                 </div>
 
@@ -682,37 +720,55 @@ export default function StudentRegistrationPage() {
                       {captures.map((cap) => (
                         <div
                           key={cap.id}
-                          className="group relative overflow-hidden rounded-xl border border-slate-200 bg-slate-50"
+                          className="group relative overflow-hidden rounded-xl border border-slate-200 bg-slate-950"
                         >
                           <img
                             src={cap.dataUrl}
                             alt={cap.angleLabel}
-                            className="h-24 w-full object-cover"
+                            className="aspect-square w-full object-contain bg-slate-950"
                           />
-                          <div className="p-2">
+                          <div className="bg-white p-2 border-t border-slate-100 flex items-center justify-between gap-1">
                             <p className="truncate text-[11px] font-medium text-slate-700">
                               {cap.angleLabel}
                             </p>
+                            <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-700">
+                              Aligned
+                            </span>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => removeCapture(cap.id)}
-                            className="absolute right-1.5 top-1.5 rounded-lg bg-slate-900/75 p-1 text-white hover:bg-rose-600 transition-colors"
-                            title="Retake / Remove image"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          <div className="absolute right-1.5 top-1.5 flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCaptureId(cap.id);
+                                setRawSampleToAlign(cap.dataUrl);
+                                setAlignModalOpen(true);
+                              }}
+                              className="rounded-lg bg-slate-900/80 p-1 text-white hover:bg-indigo-600 transition-colors"
+                              title="Adjust / Re-align photo"
+                            >
+                              <Crop className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => removeCapture(cap.id)}
+                              className="rounded-lg bg-slate-900/80 p-1 text-white hover:bg-rose-600 transition-colors"
+                              title="Remove image"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
                   )}
                 </div>
 
-                <div className="flex items-center gap-2 rounded-xl bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+                <div className="flex items-center gap-2 rounded-xl bg-indigo-50/70 px-3 py-2 text-[11px] text-indigo-900 border border-indigo-100">
                   <ShieldCheck className="h-4 w-4 text-indigo-600 shrink-0" />
                   <span>
-                    Embeddings will be generated via FastAPI FaceNet/InsightFace
-                    once backend AI is connected.
+                    1280-D face embeddings are extracted live using your trained{" "}
+                    <code>lfw_cnn_model.keras</code> AI service and stored
+                    privately in MongoDB Atlas.
                   </span>
                 </div>
               </>
@@ -730,6 +786,21 @@ export default function StudentRegistrationPage() {
           </div>
         </div>
       </form>
+
+      {/* Photo Alignment & Landmark Verification Modal */}
+      <FacePhotoAlignerModal
+        open={alignModalOpen}
+        rawImage={rawSampleToAlign}
+        onClose={() => {
+          setAlignModalOpen(false);
+          setEditingCaptureId(null);
+        }}
+        onConfirmAligned={(alignedUrl) => {
+          addAlignedSample(alignedUrl);
+          setAlignModalOpen(false);
+        }}
+        title="Align Registration Face Sample"
+      />
     </div>
   );
 }

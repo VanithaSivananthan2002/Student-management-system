@@ -146,9 +146,15 @@ interface FaceTrackContextValue {
     image: string,
     threshold: number
   ) => Promise<{
-    status: "matched" | "no_match" | "multiple_faces" | "service_offline";
+    status:
+      | "matched"
+      | "no_match"
+      | "no_face"
+      | "multiple_faces"
+      | "service_offline";
     student?: StudentWithFinancials;
     confidence?: number;
+    lfwPrediction?: { className: string; probability: number } | null;
     message?: string;
   }>;
   logIdentificationAttempt: (
@@ -175,7 +181,7 @@ export function FaceTrackProvider({ children }: { children: React.ReactNode }) {
   const [identificationLogs, setIdentificationLogs] = useState<
     IdentificationLog[]
   >([]);
-  const [matchThreshold, setMatchThreshold] = useState<number>(80);
+  const [matchThreshold, setMatchThreshold] = useState<number>(75);
 
   const refreshAll = useCallback(async () => {
     setDbError(null);
@@ -214,8 +220,19 @@ export function FaceTrackProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (pathname === "/login") {
+    if (pathname === "/login" || pathname === "/register") {
       setIsLoading(false);
+      return;
+    }
+    if (pathname === "/") {
+      // Lightweight session check for the public Home page header without blocking render
+      setIsLoading(false);
+      fetch("/api/auth/me", { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d?.user) setCurrentUser(d.user);
+        })
+        .catch(() => {});
       return;
     }
     refreshAll();

@@ -9,6 +9,7 @@ import {
   ClipboardCheck,
   CreditCard,
   Database,
+  Home,
   LayoutDashboard,
   Loader2,
   LogOut,
@@ -23,6 +24,7 @@ import {
 } from "lucide-react";
 import { cn, getInitials } from "@/lib/utils";
 import { useFaceTrack } from "@/context/FaceTrackContext";
+import { FaceTrackLogo } from "@/components/ui/FaceTrackLogo";
 
 interface NavItem {
   label: string;
@@ -32,7 +34,7 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { label: "Dashboard", href: "/", icon: LayoutDashboard },
+  { label: "Dashboard", href: "/dashboard", icon: LayoutDashboard },
   {
     label: "Identify Student",
     href: "/identify",
@@ -62,8 +64,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     clearDemoData,
   } = useFaceTrack();
 
-  // Render bare login view without sidebar
-  if (pathname === "/login") {
+  // Render public Home (/), Login (/login), and Register (/register) without dashboard sidebar
+  if (
+    pathname === "/" ||
+    pathname === "/login" ||
+    pathname === "/register"
+  ) {
     return <>{children}</>;
   }
 
@@ -71,7 +77,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const demoCount = students.filter((s) => s.isDemo).length;
 
   const isRouteActive = (href: string) => {
-    if (href === "/") return pathname === "/";
+    if (href === "/dashboard") return pathname === "/dashboard";
     if (href === "/students") {
       return (
         pathname === "/students" ||
@@ -93,22 +99,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const SidebarContent = ({ onNavigate }: { onNavigate?: () => void }) => (
     <div className="flex h-full flex-col bg-white">
-      {/* Brand Header */}
-      <div className="flex h-16 items-center gap-3 border-b border-slate-100 px-6">
-        <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-600/20">
-          <ScanFace className="h-5 w-5" />
-        </div>
-        <div>
-          <div className="flex items-center gap-1.5">
-            <span className="text-base font-bold tracking-tight text-slate-900">
-              FaceTrack
-            </span>
-            <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-700">
-              Live DB
-            </span>
+      {/* Brand Header with Cropped FaceTrack Icon */}
+      <div className="flex h-16 items-center justify-between border-b border-slate-100 px-5">
+        <Link
+          href="/dashboard"
+          onClick={onNavigate}
+          className="flex items-center gap-3"
+        >
+          <FaceTrackLogo size="md" />
+          <div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-base font-bold tracking-tight text-slate-900">
+                FaceTrack
+              </span>
+              <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-700">
+                Live DB
+              </span>
+            </div>
+            <p className="text-xs text-slate-500">Smart Student Finder</p>
           </div>
-          <p className="text-xs text-slate-500">Smart Student Finder</p>
-        </div>
+        </Link>
       </div>
 
       {/* Navigation Links */}
@@ -157,6 +167,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </Link>
           );
         })}
+
+        <div className="pt-3 mt-3 border-t border-slate-100">
+          <Link
+            href="/"
+            onClick={onNavigate}
+            className="group flex items-center gap-3 rounded-xl px-3.5 py-2 text-xs font-medium text-slate-500 hover:bg-slate-100/80 hover:text-slate-900 transition-colors"
+          >
+            <Home className="h-4 w-4 text-slate-400 group-hover:text-indigo-600" />
+            Public Home Page
+          </Link>
+        </div>
       </nav>
 
       {/* MongoDB Atlas Status & Demo Separation Controls */}
@@ -174,8 +195,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center justify-between text-[11px] text-slate-600">
-            <span>Real Students: <strong>{realCount}</strong></span>
-            <span>Demo Records: <strong>{demoCount}</strong></span>
+            <span>
+              Real Students: <strong>{realCount}</strong>
+            </span>
+            <span>
+              Demo Records: <strong>{demoCount}</strong>
+            </span>
           </div>
 
           {seedMessage && (

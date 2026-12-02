@@ -1,8 +1,7 @@
 import { SignJWT, jwtVerify } from "jose";
 import { cookies } from "next/headers";
-import bcrypt from "bcryptjs";
+import dns from "dns/promises";
 import { connectDB } from "@/lib/mongodb";
-import { UserModel } from "@/models/User";
 import { AuditLogModel } from "@/models/AuditLog";
 import { UserRole } from "@/types";
 
@@ -16,11 +15,91 @@ export interface AuthSessionUser {
   title: string;
 }
 
+const BLOCKED_FAKE_DOMAINS = new Set([
+  "example.com",
+  "example.org",
+  "example.net",
+  "test.com",
+  "fake.com",
+  "invalid.com",
+  "localhost",
+  "mailinator.com",
+  "tempmail.com",
+  "10minutemail.com",
+  "guerrillamail.com",
+  "yopmail.com",
+  "trashmail.com",
+]);
+
 function getJwtSecretKey(): Uint8Array {
   const secret =
     process.env.JWT_SECRET ||
     "facetrack-fallback-dev-secret-change-in-production";
   return new TextEncoder().encode(secret);
+}
+
+export async function validateRealEmailAddress(
+  rawEmail: string
+): Promise<{ valid: boolean; reason?: string }> {
+  const email = rawEmail.trim().toLowerCase();
+  const emailRegex = /^[a-z0-9._%+-]+@([a-z0-9-]+\.)+[a-z]{2,}$/i;
+
+  if (!emailRegex.test(email)) {
+    return {
+      valid: false,
+      reason: "Please enter a valid email address (e.g. name@gmail.com).",
+    };
+  }
+
+  const domain = email.split("@")[1] ?? "";
+  if (BLOCKED_FAKE_DOMAINS.has(domain)) {
+    return {
+      valid: false,
+      reason:
+        "Please use a real personal or institutional email address (placeholder/disposable domains are not allowed).",
+    };
+  }
+
+  // Verify the email domain actually exists and can receive mail (MX or A record)
+  try {
+    const mxRecords = await dns.resolveMx(domain);
+    if (!mxRecords || mxRecords.length === 0) {
+      return {
+        valid: false,
+        reason: `Email domain "${domain}" cannot receive mail. Please use a real email address.`,
+      };
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOTFOUND" || code === "ENODATA") {
+      return {
+        valid: false,
+        reason: `Email domain "${domain}" does not exist. Please enter a real email address.`,
+      };
+    }
+    // If local DNS resolver is offline/unreachable, fall back to strict format + blocked-list check
+  }
+
+  return { valid: true };
+}
+
+export function validatePasswordStrength(password: string): {
+  valid: boolean;
+  reason?: string;
+} {
+  if (password.length < 8) {
+    return {
+      valid: false,
+      reason: "Password must be at least 8 characters long.",
+    };
+  }
+  if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+    return {
+      valid: false,
+      reason: "Password must contain both letters and numbers.",
+    };
+  }
+  return { valid: true };
 }
 
 export async function signSessionToken(user: AuthSessionUser): Promise<string> {
@@ -60,34 +139,6 @@ export async function getSessionUser(): Promise<AuthSessionUser | null> {
   const token = cookieStore.get(AUTH_COOKIE_NAME)?.value;
   if (!token) return null;
   return verifySessionToken(token);
-}
-
-export async function ensureDefaultUsersSeeded(): Promise<void> {
-  await connectDB();
-  const count = await UserModel.countDocuments();
-  if (count > 0) return;
-
-  const [adminHash, staffHash] = await Promise.all([
-    bcrypt.hash("Admin@123", 10),
-    bcrypt.hash("Staff@123", 10),
-  ]);
-
-  await UserModel.insertMany([
-    {
-      name: "Kasun Perera",
-      email: "admin@facetrack.lk",
-      passwordHash: adminHash,
-      role: "Admin",
-      title: "Senior Institute Administrator",
-    },
-    {
-      name: "Nimali Jayawardena",
-      email: "staff@facetrack.lk",
-      passwordHash: staffHash,
-      role: "Staff",
-      title: "Front Desk Coordinator",
-    },
-  ]);
 }
 
 export async function recordAuditLog(params: {

@@ -7,10 +7,11 @@ import {
   Camera,
   CameraOff,
   CheckCircle2,
+  Cpu,
+  Crop,
   Eye,
   EyeOff,
   FlipHorizontal,
-  Info,
   Loader2,
   RefreshCw,
   ScanFace,
@@ -24,13 +25,17 @@ import {
 import { useFaceTrack } from "@/context/FaceTrackContext";
 import { formatLKR, getInitials, maskNIC } from "@/lib/utils";
 import { PaymentStatusBadge } from "@/components/ui/Badge";
+import { FacePhotoAlignerModal } from "@/components/ui/FacePhotoAlignerModal";
 import { StudentWithFinancials } from "@/types";
 
-type PreviewSimulationMode =
-  | "unconnected"
-  | "matched"
-  | "no_match"
-  | "multiple_faces";
+interface AiServiceStatus {
+  online: boolean;
+  modelFile?: string;
+  architecture?: string;
+  embeddingDim?: number;
+  lfwClassesCount?: number;
+  faceDetector?: string;
+}
 
 type RecognitionOutcome =
   | { state: "idle" }
@@ -39,9 +44,16 @@ type RecognitionOutcome =
       state: "matched";
       student: StudentWithFinancials;
       confidence: number;
+      lfwPrediction?: { className: string; probability: number } | null;
       source: "camera" | "manual";
     }
-  | { state: "no_match"; reason: string; confidence?: number }
+  | {
+      state: "no_match";
+      reason: string;
+      confidence?: number;
+      lfwPrediction?: { className: string; probability: number } | null;
+    }
+  | { state: "no_face"; reason: string }
   | { state: "multiple_faces" };
 
 export default function IdentifyStudentPage() {
@@ -51,7 +63,6 @@ export default function IdentifyStudentPage() {
     setMatchThreshold,
     markAttendance,
     identifyFaceViaApi,
-    logIdentificationAttempt,
     currentUser,
   } = useFaceTrack();
 
@@ -64,16 +75,10 @@ export default function IdentifyStudentPage() {
   const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [capturedImage, setCapturedImage] = useState<string | null>(null);
+  const [rawImageToAlign, setRawImageToAlign] = useState<string | null>(null);
+  const [alignModalOpen, setAlignModalOpen] = useState(false);
 
-  // UI Preview Simulator state (strictly opt-in; never randomly picks a student!)
-  const [simMode, setSimMode] = useState<PreviewSimulationMode>("unconnected");
-  const [simStudentId, setSimStudentId] = useState<string>(
-    studentsWithFinancials.find((s) => s.faceRegistered)?.studentId ??
-      studentsWithFinancials[0]?.studentId ??
-      ""
-  );
-  const [simConfidence, setSimConfidence] = useState<number>(95.4);
-
+  const [aiStatus, setAiStatus] = useState<AiServiceStatus | null>(null);
   const [outcome, setOutcome] = useState<RecognitionOutcome>({ state: "idle" });
   const [revealNic, setRevealNic] = useState(false);
   const [attendanceFeedback, setAttendanceFeedback] = useState<{
@@ -81,8 +86,23 @@ export default function IdentifyStudentPage() {
     message: string;
   } | null>(null);
 
-  // Manual Search Fallback (for students who opt out of biometrics or fallback lookup)
   const [manualQuery, setManualQuery] = useState("");
+
+  const checkAiHealth = useCallback(async () => {
+    try {
+      const res = await fetch("/api/face/status", { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        setAiStatus(data);
+      }
+    } catch {
+      setAiStatus({ online: false });
+    }
+  }, []);
+
+  useEffect(() => {
+    checkAiHealth();
+  }, [checkAiHealth]);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -130,17 +150,20 @@ export default function IdentifyStudentPage() {
         setCameraActive(true);
       } catch (err) {
         const errName = err instanceof Error ? err.name : "";
-        if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
+        if (
+          errName === "NotAllowedError" ||
+          errName === "PermissionDeniedError"
+        ) {
           setCameraError(
-            "Camera permission was denied. Please allow camera access in your browser address bar, upload a test photo, or search manually below."
+            "Camera permission was denied. Allow camera access in your browser address bar, upload a photo, or search manually below."
           );
         } else if (errName === "NotFoundError") {
           setCameraError(
-            "No camera device detected on this machine. Upload a sample student image or use Manual Student Search."
+            "No camera device detected on this machine. Upload a student face image or use Manual Student Search."
           );
         } else {
           setCameraError(
-            "Unable to start camera stream. Check if another application is using your webcam, or upload a frame to preview the workflow."
+            "Unable to start camera stream. Check if another application is using your webcam, or upload a frame."
           );
         }
       } finally {
@@ -149,15 +172,6 @@ export default function IdentifyStudentPage() {
     },
     [facingMode, stopCamera]
   );
-
-  useEffect(() => {
-    if (!simStudentId && studentsWithFinancials.length > 0) {
-      const firstEnrolled =
-        studentsWithFinancials.find((s) => s.faceRegistered) ??
-        studentsWithFinancials[0];
-      if (firstEnrolled) setSimStudentId(firstEnrolled.studentId);
-    }
-  }, [studentsWithFinancials, simStudentId]);
 
   useEffect(() => {
     return () => {
@@ -173,7 +187,7 @@ export default function IdentifyStudentPage() {
     }
   };
 
-  const handleCaptureFace = () => {
+  const handleCaptureFace = async () => {
     if (!videoRef.current || !canvasRef.current) return;
     const video = videoRef.current;
     const canvas = canvasRef.current;
@@ -183,22 +197,45 @@ export default function IdentifyStudentPage() {
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
-    setCapturedImage(dataUrl);
+    stopCamera();
     setOutcome({ state: "idle" });
     setAttendanceFeedback(null);
-    stopCamera();
+
+    // Check alignment on webcam capture too; if misaligned, open aligner modal so user can adjust
+    try {
+      const res = await fetch("/api/face/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image: dataUrl, autoAlign: true }),
+      });
+      const vData = await res.json();
+      if (vData.aligned && vData.alignedImage) {
+        setCapturedImage(vData.alignedImage);
+        return;
+      }
+      if (!vData.aligned) {
+        setRawImageToAlign(dataUrl);
+        setAlignModalOpen(true);
+        return;
+      }
+    } catch {
+      // Fallback to raw frame if offline
+    }
+    setCapturedImage(dataUrl);
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
-        setCapturedImage(reader.result);
+        stopCamera();
         setOutcome({ state: "idle" });
         setAttendanceFeedback(null);
-        stopCamera();
+        setRawImageToAlign(reader.result);
+        setAlignModalOpen(true);
       }
     };
     reader.readAsDataURL(file);
@@ -217,109 +254,36 @@ export default function IdentifyStudentPage() {
     setAttendanceFeedback(null);
     setRevealNic(false);
 
-    const nowLabel = new Date().toLocaleString("en-GB", {
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    const apiRes = await identifyFaceViaApi(capturedImage, matchThreshold);
+    checkAiHealth();
 
-    if (simMode === "unconnected") {
-      // Live backend API call (/api/face/identify -> FastAPI AI service + MongoDB)
-      const apiRes = await identifyFaceViaApi(capturedImage, matchThreshold);
-      if (apiRes.status === "matched" && apiRes.student) {
-        setOutcome({
-          state: "matched",
-          student: apiRes.student,
-          confidence: apiRes.confidence ?? matchThreshold,
-          source: "camera",
-        });
-      } else if (apiRes.status === "multiple_faces") {
-        setOutcome({ state: "multiple_faces" });
-      } else {
-        setOutcome({
-          state: "no_match",
-          reason:
-            apiRes.message ||
-            "No matching student found. Please try again or search manually.",
-          confidence: apiRes.confidence,
-        });
-      }
-      return;
-    }
-
-    if (simMode === "multiple_faces") {
-      await logIdentificationAttempt({
-        studentId: null,
-        studentName: "Multiple Faces Frame",
-        batchName: "—",
-        identifiedAt: nowLabel,
-        confidenceScore: null,
-        result: "Multiple Faces",
-        attendanceStatus: "N/A",
+    if (apiRes.status === "matched" && apiRes.student) {
+      setOutcome({
+        state: "matched",
+        student: apiRes.student,
+        confidence: apiRes.confidence ?? matchThreshold,
+        lfwPrediction: apiRes.lfwPrediction,
+        source: "camera",
       });
+    } else if (apiRes.status === "multiple_faces") {
       setOutcome({ state: "multiple_faces" });
-      return;
-    }
-
-    if (simMode === "no_match") {
-      await logIdentificationAttempt({
-        studentId: null,
-        studentName: "Unrecognized Individual",
-        batchName: "—",
-        identifiedAt: nowLabel,
-        confidenceScore: 48.5,
-        result: "No Match",
-        attendanceStatus: "N/A",
+    } else if (apiRes.status === "no_face") {
+      setOutcome({
+        state: "no_face",
+        reason:
+          apiRes.message ||
+          "No clear face detected in frame. Please position a single face inside the guide.",
       });
+    } else {
       setOutcome({
         state: "no_match",
         reason:
+          apiRes.message ||
           "No matching student found. Please try again or search manually.",
-        confidence: 48.5,
+        confidence: apiRes.confidence,
+        lfwPrediction: apiRes.lfwPrediction,
       });
-      return;
     }
-
-    const targetStudent = studentsWithFinancials.find(
-      (s) => s.studentId === simStudentId
-    );
-    if (!targetStudent || simConfidence < matchThreshold) {
-      await logIdentificationAttempt({
-        studentId: null,
-        studentName: "Below Threshold Frame",
-        batchName: "—",
-        identifiedAt: nowLabel,
-        confidenceScore: simConfidence,
-        result: "No Match",
-        attendanceStatus: "N/A",
-      });
-      setOutcome({
-        state: "no_match",
-        reason:
-          "No matching student found. Please try again or search manually.",
-        confidence: simConfidence,
-      });
-      return;
-    }
-
-    await logIdentificationAttempt({
-      studentId: targetStudent.studentId,
-      studentName: targetStudent.fullName,
-      batchName: targetStudent.batchName,
-      identifiedAt: nowLabel,
-      confidenceScore: simConfidence,
-      result: "Matched",
-      attendanceStatus: "Pending",
-    });
-
-    setOutcome({
-      state: "matched",
-      student: targetStudent,
-      confidence: simConfidence,
-      source: "camera",
-    });
   };
 
   const handleSelectManualStudent = (stu: StudentWithFinancials) => {
@@ -372,7 +336,6 @@ export default function IdentifyStudentPage() {
       .slice(0, 5);
   }, [manualQuery, studentsWithFinancials]);
 
-  // Keep matched student financials live if a payment was added
   const activeMatchedStudent = useMemo(() => {
     if (outcome.state !== "matched") return null;
     return (
@@ -386,23 +349,42 @@ export default function IdentifyStudentPage() {
       {/* Page Title & Threshold Config */}
       <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div>
-          <div className="inline-flex items-center gap-2 rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700">
-            <ScanFace className="h-3.5 w-3.5" />
-            Biometric Classroom Checkpoint
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-2 rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700">
+              <ScanFace className="h-3.5 w-3.5" />
+              Biometric Classroom Checkpoint
+            </span>
+            {aiStatus?.online ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
+                <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+                AI Active: {aiStatus.modelFile} ({aiStatus.lfwClassesCount} LFW
+                Classes · {aiStatus.embeddingDim}-D)
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={checkAiHealth}
+                className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800 ring-1 ring-inset ring-amber-600/20 hover:bg-amber-100"
+              >
+                <span className="h-2 w-2 rounded-full bg-amber-500" />
+                AI Service Offline — Run `npm run ai` (Click to recheck)
+              </button>
+            )}
           </div>
           <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
             Identify Student
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            Capture a student&apos;s face via webcam or mobile camera to retrieve
-            batch details, fee balances, and confirm class attendance.
+            Capture a student&apos;s face via webcam or mobile camera to match
+            against enrolled 1280-D embeddings from{" "}
+            <code>lfw_cnn_model.keras</code>.
           </p>
         </div>
 
         {/* Recognition Confidence Threshold Control */}
         <div className="flex items-center gap-4 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
           <SlidersHorizontal className="h-4 w-4 text-indigo-600 shrink-0" />
-          <div className="min-w-[180px]">
+          <div className="min-w-[185px]">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-slate-600">
                 Match Threshold
@@ -413,8 +395,8 @@ export default function IdentifyStudentPage() {
             </div>
             <input
               type="range"
-              min={60}
-              max={98}
+              min={55}
+              max={95}
               value={matchThreshold}
               onChange={(e) => setMatchThreshold(Number(e.target.value))}
               className="mt-1.5 h-1.5 w-full cursor-pointer accent-indigo-600"
@@ -424,9 +406,9 @@ export default function IdentifyStudentPage() {
         </div>
       </div>
 
-      {/* Main Two-Column Grid: Camera Left, Result & Manual Lookup Right */}
+      {/* Main Two-Column Grid */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Left Column: Camera Viewport & Controls */}
+        {/* Left Column: Camera Viewport & Model Info */}
         <div className="space-y-5 lg:col-span-7">
           <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-4">
@@ -474,7 +456,6 @@ export default function IdentifyStudentPage() {
 
             {/* Viewport Container */}
             <div className="relative aspect-video w-full overflow-hidden rounded-2xl bg-slate-900">
-              {/* Video Element */}
               <video
                 ref={videoRef}
                 playsInline
@@ -484,37 +465,48 @@ export default function IdentifyStudentPage() {
                 } ${facingMode === "user" ? "scale-x-[-1]" : ""}`}
               />
 
-              {/* Captured Image Preview */}
               {capturedImage && (
-                <img
-                  src={capturedImage}
-                  alt="Captured student face"
-                  className="h-full w-full object-cover"
-                />
-              )}
-
-              {/* Face Framing Guide Overlay when camera or image is visible */}
-              {(cameraActive || capturedImage) && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                  <div className="h-52 w-40 sm:h-60 sm:w-48 rounded-3xl border-2 border-dashed border-indigo-400/80 shadow-[0_0_0_9999px_rgba(15,23,42,0.28)]" />
+                <div className="relative flex h-full w-full items-center justify-center bg-slate-950">
+                  {/* Soft blurred backdrop so portrait/square aligned photos never leave harsh empty bars or get cropped */}
+                  <img
+                    src={capturedImage}
+                    alt=""
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-30 blur-xl"
+                  />
+                  <img
+                    src={capturedImage}
+                    alt="Aligned student face"
+                    className="relative z-10 h-full w-full object-contain"
+                  />
+                  <span className="absolute left-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-full bg-emerald-500/90 px-2.5 py-1 text-[11px] font-semibold text-white shadow-sm backdrop-blur-sm">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Face Aligned &amp; Ready
+                  </span>
                 </div>
               )}
 
-              {/* Processing Scanning Overlay */}
+              {cameraActive && !capturedImage && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <div className="relative h-52 w-40 sm:h-60 sm:w-48 rounded-[999px] border-2 border-dashed border-indigo-400/85 shadow-[0_0_0_9999px_rgba(15,23,42,0.32)]">
+                    <div className="absolute top-[38%] left-3 right-3 border-t border-indigo-300/60" />
+                  </div>
+                </div>
+              )}
+
               {outcome.state === "processing" && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-900/75 backdrop-blur-sm text-white">
                   <Loader2 className="h-10 w-10 animate-spin text-indigo-400" />
                   <p className="mt-3 text-sm font-semibold">
-                    Analyzing Facial Landmarks &amp; Embeddings...
+                    Running YuNet Face Detection &amp; MobileNetV2 CNN...
                   </p>
                   <p className="mt-1 text-xs text-slate-300">
-                    Comparing against registered student embeddings (Threshold:{" "}
-                    {matchThreshold}%)
+                    Comparing 1280-D face embedding against MongoDB enrollments
+                    (Threshold: {matchThreshold}%)
                   </p>
                 </div>
               )}
 
-              {/* Idle Placeholder */}
               {!cameraActive && !capturedImage && (
                 <div className="flex h-full flex-col items-center justify-center px-6 text-center text-white">
                   <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white/10 text-indigo-300">
@@ -595,6 +587,18 @@ export default function IdentifyStudentPage() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => {
+                      setRawImageToAlign(capturedImage);
+                      setAlignModalOpen(true);
+                    }}
+                    disabled={outcome.state === "processing"}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 text-sm font-semibold text-indigo-700 hover:bg-indigo-100 transition-colors"
+                  >
+                    <Crop className="h-4 w-4" />
+                    Adjust / Align
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleRetake}
                     disabled={outcome.state === "processing"}
                     className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors"
@@ -606,92 +610,28 @@ export default function IdentifyStudentPage() {
               )}
 
               <span className="text-xs text-slate-400">
-                Single-face capture enforced
+                OpenCV YuNet single-face enforcement
               </span>
             </div>
           </div>
 
-          {/* Frontend UI State Simulator (Clearly separated, opt-in only, never random!) */}
-          <div className="rounded-2xl border border-indigo-100 bg-indigo-50/50 p-4">
-            <div className="flex items-start gap-2.5">
-              <Info className="h-4 w-4 text-indigo-600 mt-0.5 shrink-0" />
-              <div className="flex-1 space-y-3">
-                <div>
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-950">
-                    Frontend UI State Preview (FastAPI AI Not Connected Yet)
-                  </h3>
-                  <p className="mt-0.5 text-xs text-slate-600">
-                    FaceTrack never guesses or randomly returns a student. Choose
-                    a UI state below if you want to preview how matched profiles,
-                    threshold rejections, or multi-face alerts render after
-                    clicking <strong>Identify Student</strong>.
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Recognition Response State
-                    </label>
-                    <select
-                      value={simMode}
-                      onChange={(e) =>
-                        setSimMode(e.target.value as PreviewSimulationMode)
-                      }
-                      className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-indigo-500 focus:outline-none"
-                    >
-                      <option value="unconnected">
-                        Default (AI Service Offline – Safe No Match)
-                      </option>
-                      <option value="matched">
-                        Preview Matched Student Profile
-                      </option>
-                      <option value="no_match">
-                        Preview &ldquo;No Matching Student Found&rdquo;
-                      </option>
-                      <option value="multiple_faces">
-                        Preview &ldquo;Multiple Faces Detected&rdquo; Alert
-                      </option>
-                    </select>
-                  </div>
-
-                  {simMode === "matched" && (
-                    <div className="space-y-2">
-                      <div>
-                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                          Select Enrolled Face Profile to Preview
-                        </label>
-                        <select
-                          value={simStudentId}
-                          onChange={(e) => setSimStudentId(e.target.value)}
-                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-indigo-500 focus:outline-none"
-                        >
-                          {studentsWithFinancials
-                            .filter((s) => s.faceRegistered)
-                            .map((s) => (
-                              <option key={s.id} value={s.studentId}>
-                                {s.fullName} ({s.studentId})
-                              </option>
-                            ))}
-                        </select>
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] text-slate-600">
-                        <span>Simulated Score: {simConfidence}%</span>
-                        <input
-                          type="range"
-                          min={50}
-                          max={99}
-                          step={0.5}
-                          value={simConfidence}
-                          onChange={(e) =>
-                            setSimConfidence(Number(e.target.value))
-                          }
-                          className="w-28 accent-indigo-600"
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
+          {/* Trained Model & Biometric Pipeline Info Card */}
+          <div className="rounded-2xl border border-indigo-100 bg-indigo-50/45 p-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white">
+                <Cpu className="h-4 w-4" />
+              </div>
+              <div className="flex-1 text-xs">
+                <h3 className="font-bold text-slate-900">
+                  Trained AI Pipeline: <code>lfw_cnn_model.keras</code> +{" "}
+                  <code>class_names.json</code>
+                </h3>
+                <p className="mt-1 text-slate-600 leading-relaxed">
+                  OpenCV YuNet crops the student&apos;s face (`160×160` RGB) and
+                  extracts a <strong>1280-D MobileNetV2 embedding</strong>{" "}
+                  trained across <strong>423 LFW face identities</strong> to
+                  match enrolled students via cosine similarity.
+                </p>
               </div>
             </div>
           </div>
@@ -699,7 +639,6 @@ export default function IdentifyStudentPage() {
 
         {/* Right Column: Recognition Result Card + Manual Student Search */}
         <div className="space-y-5 lg:col-span-5">
-          {/* Recognition Result Display */}
           <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm">
             <h2 className="text-base font-semibold text-slate-900">
               Identification Result
@@ -712,9 +651,8 @@ export default function IdentifyStudentPage() {
                   Awaiting Face Capture or Manual Lookup
                 </p>
                 <p className="mt-1 text-xs text-slate-500 max-w-xs">
-                  Capture a student&apos;s face and click{" "}
-                  <strong>Identify Student</strong>, or use the manual search box
-                  below.
+                  Capture or upload a student&apos;s face and click{" "}
+                  <strong>Identify Student</strong>, or search manually below.
                 </p>
               </div>
             )}
@@ -723,11 +661,27 @@ export default function IdentifyStudentPage() {
               <div className="mt-6 flex flex-col items-center justify-center rounded-xl bg-indigo-50/50 px-5 py-10 text-center">
                 <Loader2 className="h-8 w-8 animate-spin text-indigo-600" />
                 <p className="mt-3 text-sm font-semibold text-indigo-950">
-                  Matching Student Profile...
+                  Matching Student Face Embedding...
                 </p>
                 <p className="mt-1 text-xs text-slate-500">
-                  Verifying confidence score against {matchThreshold}% threshold
+                  Verifying similarity score against {matchThreshold}% threshold
                 </p>
+              </div>
+            )}
+
+            {outcome.state === "no_face" && (
+              <div className="mt-5 rounded-xl border border-amber-200 bg-amber-50/80 p-5">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="text-sm font-semibold text-amber-900">
+                      No Clear Face Detected
+                    </h3>
+                    <p className="mt-1 text-xs leading-relaxed text-amber-800">
+                      {outcome.reason}
+                    </p>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -735,24 +689,27 @@ export default function IdentifyStudentPage() {
               <div className="mt-5 rounded-xl border border-rose-200 bg-rose-50/70 p-5">
                 <div className="flex items-start gap-3">
                   <XCircle className="h-5 w-5 text-rose-600 shrink-0 mt-0.5" />
-                  <div>
+                  <div className="space-y-1.5">
                     <h3 className="text-sm font-semibold text-rose-900">
                       No Matching Student Found
                     </h3>
-                    <p className="mt-1 text-xs leading-relaxed text-rose-800">
-                      No matching student found. Please try again or search
-                      manually.
+                    <p className="text-xs leading-relaxed text-rose-800">
+                      {outcome.reason}
                     </p>
-                    {outcome.confidence !== undefined && (
-                      <p className="mt-2 text-[11px] font-medium text-rose-700">
-                        Highest match score ({outcome.confidence.toFixed(1)}%) was
-                        below required threshold ({matchThreshold}%).
-                      </p>
-                    )}
-                    {simMode === "unconnected" && (
-                      <p className="mt-2 rounded-lg bg-white/80 px-2.5 py-1.5 text-[11px] text-slate-600 border border-rose-100">
-                        Tip: Use Manual Search below or switch the UI Preview
-                        dropdown on the left to inspect a matched student card.
+                    {outcome.confidence !== undefined &&
+                      outcome.confidence > 0 && (
+                        <p className="text-[11px] font-medium text-rose-700">
+                          Closest student similarity ({outcome.confidence}%) was
+                          below required threshold ({matchThreshold}%).
+                        </p>
+                      )}
+                    {outcome.lfwPrediction && (
+                      <p className="rounded-lg bg-white/80 px-2.5 py-1.5 text-[11px] text-slate-600 border border-rose-100">
+                        LFW Classifier Feature:{" "}
+                        <strong>
+                          {outcome.lfwPrediction.className.replaceAll("_", " ")}
+                        </strong>{" "}
+                        ({outcome.lfwPrediction.probability}%)
                       </p>
                     )}
                   </div>
@@ -780,28 +737,35 @@ export default function IdentifyStudentPage() {
 
             {outcome.state === "matched" && activeMatchedStudent && (
               <div className="mt-4 space-y-4">
-                {/* Matched Header Banner */}
                 <div className="flex items-center justify-between rounded-xl bg-emerald-50/90 px-3.5 py-2.5 ring-1 ring-inset ring-emerald-600/20">
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
                     <CheckCircle2 className="h-4 w-4 text-emerald-600" />
                     {outcome.source === "camera"
-                      ? "Biometric Match Verified"
+                      ? "AI Biometric Match Verified"
                       : "Selected via Manual Lookup"}
                   </span>
                   {outcome.source === "camera" && (
                     <span className="rounded-full bg-white px-2.5 py-0.5 text-xs font-bold text-emerald-700 shadow-sm">
-                      {outcome.confidence.toFixed(1)}% Match
+                      {outcome.confidence.toFixed(1)}% Similarity
                     </span>
                   )}
                 </div>
 
                 {/* Student Identity Summary */}
                 <div className="flex items-center gap-3.5">
-                  <div
-                    className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br ${activeMatchedStudent.avatarColor} text-lg font-bold text-white shadow-sm`}
-                  >
-                    {getInitials(activeMatchedStudent.fullName)}
-                  </div>
+                  {activeMatchedStudent.facePreviewUrl ? (
+                    <img
+                      src={activeMatchedStudent.facePreviewUrl}
+                      alt={activeMatchedStudent.fullName}
+                      className="h-14 w-14 shrink-0 rounded-2xl object-cover ring-2 ring-emerald-200"
+                    />
+                  ) : (
+                    <div
+                      className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br ${activeMatchedStudent.avatarColor} text-lg font-bold text-white shadow-sm`}
+                    >
+                      {getInitials(activeMatchedStudent.fullName)}
+                    </div>
+                  )}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
                       <h3 className="truncate text-lg font-bold text-slate-900">
@@ -892,12 +856,13 @@ export default function IdentifyStudentPage() {
                           : "text-slate-800"
                       }`}
                     >
-                      {formatLKR(Math.max(0, activeMatchedStudent.remainingBalance))}
+                      {formatLKR(
+                        Math.max(0, activeMatchedStudent.remainingBalance)
+                      )}
                     </p>
                   </div>
                 </div>
 
-                {/* Attendance Confirmation Feedback */}
                 {attendanceFeedback && (
                   <div
                     className={`rounded-xl px-3.5 py-2.5 text-xs font-medium ${
@@ -910,12 +875,14 @@ export default function IdentifyStudentPage() {
                   </div>
                 )}
 
-                {/* Confirm Attendance + View Full Profile Actions */}
                 <div className="flex flex-col gap-2.5 sm:flex-row">
                   <button
                     type="button"
                     onClick={() =>
-                      handleConfirmAttendance(activeMatchedStudent, outcome.source)
+                      handleConfirmAttendance(
+                        activeMatchedStudent,
+                        outcome.source
+                      )
                     }
                     className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 transition-colors"
                   >
@@ -942,8 +909,7 @@ export default function IdentifyStudentPage() {
               </h2>
             </div>
             <p className="mt-1 text-xs text-slate-500">
-              For students without biometric consent or if classroom lighting
-              prevents camera recognition.
+              For students without biometric consent or manual search by ID/NIC.
             </p>
 
             <div className="relative mt-3.5">
@@ -991,6 +957,21 @@ export default function IdentifyStudentPage() {
           </div>
         </div>
       </div>
+
+      {/* Interactive Photo Alignment & Verification Modal */}
+      <FacePhotoAlignerModal
+        open={alignModalOpen}
+        rawImage={rawImageToAlign}
+        onClose={() => setAlignModalOpen(false)}
+        onConfirmAligned={(alignedUrl) => {
+          setCapturedImage(alignedUrl);
+          setRawImageToAlign(alignedUrl);
+          setAlignModalOpen(false);
+          setOutcome({ state: "idle" });
+          setAttendanceFeedback(null);
+        }}
+        title="Align Student Photo for Identification"
+      />
     </div>
   );
 }

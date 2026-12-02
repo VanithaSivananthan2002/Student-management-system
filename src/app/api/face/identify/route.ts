@@ -28,7 +28,7 @@ export async function POST(req: NextRequest) {
     await connectDB();
     const body = await req.json();
     const image = String(body.image ?? "");
-    const threshold = Math.min(99, Math.max(50, Number(body.threshold) || 80));
+    const threshold = Math.min(99, Math.max(50, Number(body.threshold) || 75));
 
     if (!image) {
       return NextResponse.json(
@@ -38,9 +38,9 @@ export async function POST(req: NextRequest) {
     }
 
     const faceServiceUrl =
-      process.env.FACE_SERVICE_URL || "http://localhost:8000";
+      process.env.FACE_SERVICE_URL || "http://127.0.0.1:8000";
 
-    // Gather registered student embeddings securely (server-side only; never sent to client!)
+    // Gather registered student 1280-D embeddings server-side only (never exposed to client!)
     const enrolledStudents = await StudentModel.find({
       faceRegistered: true,
       faceConsent: true,
@@ -75,20 +75,26 @@ export async function POST(req: NextRequest) {
           threshold: threshold / 100,
           candidates,
         }),
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(15000),
       });
     } catch {
-      // FastAPI service is not running yet — return honest status without guessing a random student
       return NextResponse.json({
         status: "service_offline",
         message:
-          "No matching student found. Please try again or search manually. (Python FastAPI AI service at " +
-          faceServiceUrl +
-          " is not running yet.)",
+          "Python FastAPI AI service is offline on port 8000. Start it in a second terminal with `npm run ai`, or use Manual Student Lookup below.",
       });
     }
 
     const aiData = await aiResponse.json();
+
+    if (aiData.status === "no_face") {
+      return NextResponse.json({
+        status: "no_face",
+        message:
+          aiData.message ||
+          "No clear face detected in the captured image. Please center the student's face in good lighting.",
+      });
+    }
 
     if (aiData.status === "multiple_faces") {
       const log = await IdentificationLogModel.create({
@@ -123,7 +129,7 @@ export async function POST(req: NextRequest) {
 
     const confidencePct =
       typeof aiData.confidence === "number"
-        ? aiData.confidence <= 1
+        ? aiData.confidence <= 1 && aiData.confidence > 0
           ? aiData.confidence * 100
           : aiData.confidence
         : 0;
@@ -138,7 +144,8 @@ export async function POST(req: NextRequest) {
         studentName: "Unrecognized Individual",
         batchName: "—",
         identifiedAt: nowLabel,
-        confidenceScore: confidencePct > 0 ? Number(confidencePct.toFixed(1)) : null,
+        confidenceScore:
+          confidencePct > 0 ? Number(confidencePct.toFixed(1)) : null,
         result: "No Match",
         attendanceStatus: "N/A",
         performedBy: user.name,
@@ -147,9 +154,14 @@ export async function POST(req: NextRequest) {
 
       return NextResponse.json({
         status: "no_match",
-        confidence: confidencePct > 0 ? Number(confidencePct.toFixed(1)) : undefined,
+        confidence:
+          confidencePct > 0 ? Number(confidencePct.toFixed(1)) : undefined,
+        lfwPrediction: aiData.lfwPrediction ?? null,
+        enrolledEmbeddingsCount: candidates.length,
         message:
-          "No matching student found. Please try again or search manually.",
+          candidates.length === 0
+            ? "No students have generated 1280-D AI face embeddings yet. Enroll a student's face on Register Student or Student Profile while the AI service is running."
+            : "No matching student found. Please try again or search manually.",
         log: {
           id: String(log._id),
           studentId: null,
@@ -211,6 +223,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       status: "matched",
       confidence: Number(confidencePct.toFixed(1)),
+      lfwPrediction: aiData.lfwPrediction ?? null,
       student: {
         id: String(matchedStu._id),
         studentId: matchedStu.studentId,

@@ -44,37 +44,52 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // Enroll / update face samples; attempt FastAPI embedding extraction if service is running
-    const samplesCount = Math.max(1, Number(body.samplesCount) || 1);
     const previewUrl =
       typeof body.previewUrl === "string" ? body.previewUrl : undefined;
     const images: string[] = Array.isArray(body.images) ? body.images : [];
+    const faceServiceUrl =
+      process.env.FACE_SERVICE_URL || "http://127.0.0.1:8000";
 
     let embeddingSaved = false;
-    const faceServiceUrl = process.env.FACE_SERVICE_URL;
-    if (faceServiceUrl && images.length > 0) {
+    let validSamples = Math.max(1, Number(body.samplesCount) || images.length || 1);
+    let aiWarning: string | undefined;
+
+    if (images.length > 0) {
       try {
         const aiRes = await fetch(`${faceServiceUrl}/extract-embedding`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ images }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(15000),
         });
+
         if (aiRes.ok) {
           const aiJson = await aiRes.json();
+          if (aiJson.status === "no_face") {
+            return NextResponse.json(
+              {
+                error:
+                  aiJson.message ||
+                  "No clear face detected in the captured image(s).",
+              },
+              { status: 400 }
+            );
+          }
           if (Array.isArray(aiJson.embedding) && aiJson.embedding.length > 0) {
             student.faceEmbedding = aiJson.embedding;
+            validSamples = Number(aiJson.validSamples) || validSamples;
             embeddingSaved = true;
           }
         }
       } catch {
-        // FastAPI AI service is not started yet; metadata saved cleanly for next phase
+        aiWarning =
+          "Python AI service is currently offline (run `npm run ai`). Student profile saved, but face embeddings need the AI service running.";
       }
     }
 
     student.faceConsent = true;
-    student.faceRegistered = true;
-    student.faceSamplesCount = samplesCount;
+    student.faceRegistered = embeddingSaved || images.length > 0;
+    student.faceSamplesCount = validSamples;
     if (previewUrl) {
       student.facePreviewUrl = previewUrl;
     }
@@ -85,12 +100,13 @@ export async function POST(req: NextRequest) {
       targetType: "Student",
       targetId: studentDbId,
       user,
-      details: `Updated biometric face enrollment (${samplesCount} samples) for ${student.fullName}`,
+      details: `Enrolled biometric face embedding (${validSamples} samples, embeddingSaved=${embeddingSaved}) for ${student.fullName}`,
     });
 
     return NextResponse.json({
       ok: true,
       embeddingSaved,
+      warning: aiWarning,
       student: {
         id: String(student._id),
         faceRegistered: student.faceRegistered,
