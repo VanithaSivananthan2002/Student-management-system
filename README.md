@@ -1,12 +1,19 @@
 # FaceTrack – Smart Student Finder & Management System
 
-Full-stack AI-based student identification, batch scheduling, attendance tracking, and Sri Lankan Rupee (`LKR` / `Rs.`) tuition payment management platform built with **Next.js 15**, **TypeScript**, **Tailwind CSS**, **MongoDB Atlas (Mongoose)**, and a **Python FastAPI + Keras/OpenCV AI Service**.
+Modern AI-ready student identification, batch scheduling, attendance tracking, and Sri Lankan Rupee (`LKR` / `Rs.`) tuition payment management platform built with **Next.js 15**, **TypeScript**, **Tailwind CSS**, and **MongoDB Atlas (Mongoose)**.
 
-## Trained AI Face Recognition Pipeline (`ai-service/`)
+## Default Staff Accounts (Auto-Seeded on First Login)
 
-- **Trained Keras Model**: `ai-service/models/lfw_cnn_model.keras` (`MobileNetV2` `160×160` RGB trained on `423` LFW face identities in `ai-service/models/class_names.json`).
-- **Face Detection**: OpenCV `FaceDetectorYN` (`YuNet` ONNX) crops single foreground faces with context padding and rejects frames containing multiple faces or no faces.
-- **Open-Set Student Matching**: Extracts mean-centered L2-normalized **`1280`-D face embeddings** (`global_average_pooling2d`) during Student Registration and matches live camera captures via cosine similarity against MongoDB Atlas enrollments.
+- **Administrator**: `admin@facetrack.lk` / `Admin@123` (Full access: create/edit/delete students & batches, seed/clear demo dataset, reveal NICs)
+- **Front Desk Staff**: `staff@facetrack.lk` / `Staff@123` (Standard access: identify students, register students, record payments, confirm attendance)
+
+## Key Backend & Security Features
+
+- **MongoDB Atlas + Mongoose Models**: `User`, `Batch`, `Student`, `Payment`, `Attendance`, `IdentificationLog`, and `AuditLog` with unique & compound indexes.
+- **Biometric Privacy**: `faceEmbedding` is marked `select: false` on `Student` so raw biometric vectors are never exposed in standard API responses.
+- **Dynamic Financial Ledger**: `totalPaid`, `remainingBalance`, and `paymentStatus` (`Paid`, `Partially Paid`, `Unpaid`, `Overpaid`) are computed dynamically from `Payment` records.
+- **Demo vs Real Record Separation**: Sample demo data is tagged with `isDemo: true` and can be seeded or cleared independently without affecting real student records (`isDemo: false`).
+- **JWT HTTP-Only Cookie Auth + Edge Middleware**: Protects UI routes and `/api/*` endpoints with role-based permissions and rate limiting.
 
 ## Running Locally (2 Terminals)
 
