@@ -1,0 +1,55 @@
+I have an existing Student Management System built using Next.js, MongoDB, and a Python FastAPI AI service.
+
+I have a problem with student identification.
+
+Currently, when I register a student, my MongoDB database saves only student details. It does not save face images or face embeddings. Therefore, when I try to identify the same student after a few days, the system displays "Student Not Found".
+
+I want you to improve my existing project by implementing face recognition using a pretrained face embedding model such as FaceNet or ArcFace.
+
+IMPORTANT REQUIREMENTS:
+
+1. First inspect my entire existing project structure and understand the current registration, MongoDB, attendance, frontend, backend, and Python AI service implementations.
+
+2. Do not create a new project or unnecessarily replace existing code.
+
+3. Student Registration:
+- Allow capturing 3–5 clear face images using the webcam.
+- Detect and validate the face.
+- Generate face embeddings using a suitable pretrained model.
+- Save the embeddings securely in MongoDB together with the student's existing details.
+- Avoid saving unnecessary duplicate images.
+
+4. Student Identification:
+- Capture a new image using the webcam.
+- Generate its face embedding using the same model.
+- Compare it with registered student embeddings.
+- Return the matching student ID and details when the similarity passes a validated threshold.
+- If no reliable match exists, return "Student Not Found".
+- Support multiple registered students.
+
+5. MongoDB:
+- Preserve my existing student collection and fields.
+- Add the necessary face embedding fields.
+- Make sure face data remains available after restarting the application.
+
+6. Attendance:
+- After successful identification, show student name, student ID, batch, and payment status.
+- Prevent duplicate attendance records for the same student on the same day.
+- Do not automatically mark attendance when face verification is uncertain.
+
+7. Security:
+- Add consent-based biometric enrollment.
+- Protect stored biometric data.
+- Provide a manual identification alternative.
+- Do not expose face embeddings to the frontend.
+
+8. Testing:
+- Test registration and identification using the same student after restarting the application.
+- Test identification after several days using newly captured images.
+- Test an unknown person and ensure the system does not incorrectly identify them.
+
+9. Explain all required Python packages, environment variables, installation commands, and how to run the Next.js and FastAPI services.
+
+Before modifying files, show me your proposed changes. Implement them step by step and explain each change.
+
+My existing Python service is in the `ai-service` folder. Inspect its current main.py before making modifications.

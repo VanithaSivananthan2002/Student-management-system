@@ -116,7 +116,7 @@ interface FaceTrackContextValue {
     samplesCount: number,
     previewUrl?: string,
     images?: string[]
-  ) => Promise<void>;
+  ) => Promise<{ ok: boolean; error?: string }>;
   addBatch: (
     input: NewBatchInput
   ) => Promise<{ ok: boolean; error?: string; batch?: Batch }>;
@@ -154,7 +154,8 @@ interface FaceTrackContextValue {
       | "service_offline";
     student?: StudentWithFinancials;
     confidence?: number;
-    lfwPrediction?: { className: string; probability: number } | null;
+    cosineSimilarity?: number;
+    uncertain?: boolean;
     message?: string;
   }>;
   logIdentificationAttempt: (
@@ -321,25 +322,6 @@ export function FaceTrackProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: data.error || "Failed to register student." };
     }
 
-    if (
-      input.faceConsent &&
-      input.faceImages &&
-      input.faceImages.length > 0 &&
-      data.student?.id
-    ) {
-      await fetch("/api/students/register-face", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: data.student.id,
-          action: "enroll",
-          samplesCount: input.faceImages.length,
-          previewUrl: input.facePreviewUrl,
-          images: input.faceImages,
-        }),
-      }).catch(() => {});
-    }
-
     await refreshAll();
     return { ok: true, student: data.student };
   };
@@ -396,7 +378,7 @@ export function FaceTrackProvider({ children }: { children: React.ReactNode }) {
     previewUrl?: string,
     images?: string[]
   ) => {
-    await fetch("/api/students/register-face", {
+    const res = await fetch("/api/students/register-face", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -407,7 +389,15 @@ export function FaceTrackProvider({ children }: { children: React.ReactNode }) {
         images: images ?? (previewUrl ? [previewUrl] : []),
       }),
     });
+    const data = await res.json();
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data.error || "Failed to enroll face biometric data.",
+      };
+    }
     await refreshAll();
+    return { ok: true };
   };
 
   const addBatch = async (input: NewBatchInput) => {

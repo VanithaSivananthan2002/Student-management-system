@@ -72,14 +72,13 @@ export async function POST(req: NextRequest) {
 
     const duplicate = await AttendanceModel.findOne({
       studentId,
-      batchId,
       date: today,
     }).lean();
 
     if (duplicate) {
       return NextResponse.json(
         {
-          error: `Attendance already recorded today (${today} at ${duplicate.time}) for this student and batch session.`,
+          error: `Attendance already recorded today (${today} at ${duplicate.time}) for student ${studentId}. Duplicate same-day attendance is blocked.`,
         },
         { status: 409 }
       );

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -10,23 +10,65 @@ import {
   CheckCircle2,
   Crop,
   FlipHorizontal,
+  Loader2,
   ScanFace,
   ShieldCheck,
+  Smartphone,
   Trash2,
   Upload,
   UserPlus,
 } from "lucide-react";
 import { useFaceTrack } from "@/context/FaceTrackContext";
+import { useCameraStream } from "@/hooks/useCameraStream";
 import { formatLKR, validateSriLankanNIC } from "@/lib/utils";
 import { FacePhotoAlignerModal } from "@/components/ui/FacePhotoAlignerModal";
 import { FaceCaptureSample, PaymentMethod } from "@/types";
+
+const MIN_FACE_SAMPLES = 3;
+const MAX_FACE_SAMPLES = 5;
 
 const ANGLE_PRESETS = [
   "Front – Neutral Expression",
   "Slight Left Turn (15°)",
   "Slight Right Turn (15°)",
+  "Chin Slightly Elevated",
   "Balanced Classroom Lighting",
 ];
+
+async function computeGrayscaleSignature(dataUrl: string): Promise<number[]> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      const size = 32;
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        resolve([]);
+        return;
+      }
+      ctx.drawImage(img, 0, 0, size, size);
+      const { data } = ctx.getImageData(0, 0, size, size);
+      const gray: number[] = [];
+      for (let i = 0; i < data.length; i += 4) {
+        gray.push(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+      }
+      resolve(gray);
+    };
+    img.onerror = () => resolve([]);
+    img.src = dataUrl;
+  });
+}
+
+function meanAbsPixelDiff(a: number[], b: number[]): number {
+  if (a.length === 0 || a.length !== b.length) return 999;
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) {
+    sum += Math.abs(a[i] - b[i]);
+  }
+  return sum / a.length;
+}
 
 export default function StudentRegistrationPage() {
   const { batches, students, addStudent } = useFaceTrack();
@@ -55,12 +97,26 @@ export default function StudentRegistrationPage() {
   // Face registration states
   const [faceConsent, setFaceConsent] = useState(true);
   const [captures, setCaptures] = useState<FaceCaptureSample[]>([]);
-  const [cameraActive, setCameraActive] = useState(false);
-  const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
-  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [captureWarning, setCaptureWarning] = useState<string | null>(null);
   const [rawSampleToAlign, setRawSampleToAlign] = useState<string | null>(null);
   const [editingCaptureId, setEditingCaptureId] = useState<string | null>(null);
   const [alignModalOpen, setAlignModalOpen] = useState(false);
+
+  const {
+    videoRef,
+    cameraActive,
+    cameraStarting,
+    cameraError,
+    facingMode,
+    isMirrored,
+    devices,
+    selectedDeviceId,
+    startCamera,
+    stopCamera,
+    switchFacingMode,
+    selectCameraDevice,
+    captureFrame,
+  } = useCameraStream("environment");
 
   // Submission states
   const [submitting, setSubmitting] = useState(false);
@@ -79,10 +135,6 @@ export default function StudentRegistrationPage() {
     }
   }, [batches, batchId]);
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-
   // Live duplicate NIC check
   const duplicateNicStudent = useMemo(() => {
     const normalized = nic.trim().toUpperCase();
@@ -99,57 +151,8 @@ export default function StudentRegistrationPage() {
     }
   };
 
-  const stopCamera = useCallback(() => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-    setCameraActive(false);
-  }, []);
-
-  const startCamera = useCallback(
-    async (mode: "user" | "environment" = facingMode) => {
-      setCameraError(null);
-      stopCamera();
-
-      if (
-        typeof navigator === "undefined" ||
-        !navigator.mediaDevices?.getUserMedia
-      ) {
-        setCameraError(
-          "Camera API unavailable in this browser. You can upload face photos below instead."
-        );
-        return;
-      }
-
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: mode, width: { ideal: 960 }, height: { ideal: 720 } },
-          audio: false,
-        });
-        streamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play().catch(() => {});
-        }
-        setCameraActive(true);
-      } catch {
-        setCameraError(
-          "Could not access webcam. Allow camera permissions or upload face angle photos below."
-        );
-      }
-    },
-    [facingMode, stopCamera]
-  );
-
-  useEffect(() => {
-    return () => stopCamera();
-  }, [stopCamera]);
-
-  const addAlignedSample = (alignedDataUrl: string) => {
+  const addAlignedSample = async (alignedDataUrl: string) => {
+    setCaptureWarning(null);
     if (editingCaptureId) {
       setCaptures((prev) =>
         prev.map((c) =>
@@ -159,6 +162,31 @@ export default function StudentRegistrationPage() {
       setEditingCaptureId(null);
       return;
     }
+
+    if (captures.length >= MAX_FACE_SAMPLES) {
+      setCaptureWarning(
+        `Maximum ${MAX_FACE_SAMPLES} face samples reached. Remove a sample if you want to retake an angle.`
+      );
+      return;
+    }
+
+    // Check against near-duplicate identical frames before adding
+    const newSig = await computeGrayscaleSignature(alignedDataUrl);
+    if (newSig.length > 0 && captures.length > 0) {
+      const existingSigs = await Promise.all(
+        captures.map((c) => computeGrayscaleSignature(c.dataUrl))
+      );
+      const isDuplicate = existingSigs.some(
+        (sig) => meanAbsPixelDiff(newSig, sig) < 4.2
+      );
+      if (isDuplicate) {
+        setCaptureWarning(
+          "Duplicate frame skipped: please turn the student's head slightly (10°–15°) or adjust expression before capturing the next sample."
+        );
+        return;
+      }
+    }
+
     const nextAngle =
       ANGLE_PRESETS[captures.length] ?? `Angle Sample #${captures.length + 1}`;
     setCaptures((prev) => [
@@ -173,15 +201,15 @@ export default function StudentRegistrationPage() {
   };
 
   const handleCaptureSample = async () => {
-    if (!videoRef.current || !canvasRef.current) return;
-    const video = videoRef.current;
-    const canvas = canvasRef.current;
-    canvas.width = video.videoWidth || 640;
-    canvas.height = video.videoHeight || 480;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
+    setCaptureWarning(null);
+    if (captures.length >= MAX_FACE_SAMPLES) {
+      setCaptureWarning(
+        `Maximum ${MAX_FACE_SAMPLES} face samples captured. Ready to save registration.`
+      );
+      return;
+    }
+    const dataUrl = captureFrame(0.92);
+    if (!dataUrl) return;
 
     // Automatically check face alignment & auto-center webcam capture
     try {
@@ -193,16 +221,15 @@ export default function StudentRegistrationPage() {
       const vData = await res.json();
       if (vData.aligned && vData.alignedImage) {
         setEditingCaptureId(null);
-        addAlignedSample(vData.alignedImage);
+        await addAlignedSample(vData.alignedImage);
         return;
       }
-      // If misaligned / tilted / multiple faces, open interactive aligner modal
       setEditingCaptureId(null);
       setRawSampleToAlign(dataUrl);
       setAlignModalOpen(true);
       return;
     } catch {
-      addAlignedSample(dataUrl);
+      await addAlignedSample(dataUrl);
     }
   };
 
@@ -251,6 +278,12 @@ export default function StudentRegistrationPage() {
     }
     if (!batchId) {
       setFormError("Please create and select an active batch first.");
+      return;
+    }
+    if (faceConsent && captures.length < MIN_FACE_SAMPLES) {
+      setFormError(
+        `Please capture ${MIN_FACE_SAMPLES} to ${MAX_FACE_SAMPLES} clear face samples from slightly different angles (currently ${captures.length}), or uncheck Biometric Consent for manual lookup only.`
+      );
       return;
     }
 
@@ -401,11 +434,10 @@ export default function StudentRegistrationPage() {
                   value={nic}
                   onChange={(e) => setNic(e.target.value)}
                   placeholder="e.g. 200714502891 or 992841293V"
-                  className={`w-full rounded-xl border px-3.5 py-2.5 text-sm font-mono focus:outline-none ${
-                    duplicateNicStudent
-                      ? "border-rose-400 bg-rose-50/40 text-rose-900"
-                      : "border-slate-200 text-slate-900 focus:border-indigo-500"
-                  }`}
+                  className={`w-full rounded-xl border px-3.5 py-2.5 text-sm font-mono focus:outline-none ${duplicateNicStudent
+                    ? "border-rose-400 bg-rose-50/40 text-rose-900"
+                    : "border-slate-200 text-slate-900 focus:border-indigo-500"
+                    }`}
                 />
                 {duplicateNicStudent && (
                   <p className="mt-1 text-[11px] font-medium text-rose-600">
@@ -580,7 +612,7 @@ export default function StudentRegistrationPage() {
                   3. Biometric Face Registration
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Capture 3–4 angles for reliable classroom identification
+                  Capture 3–5 clear poses for cross-day ArcFace identification
                 </p>
               </div>
               <ScanFace className="h-5 w-5 text-indigo-600" />
@@ -609,21 +641,61 @@ export default function StudentRegistrationPage() {
 
             {faceConsent && (
               <>
+                {/* Front | Back Camera Mode & Device Selector */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100/80 p-0.5 text-xs font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => switchFacingMode("user")}
+                      className={`rounded-lg px-2.5 py-1 transition-all ${facingMode === "user"
+                        ? "bg-white text-indigo-700 shadow-sm"
+                        : "text-slate-600 hover:text-slate-900"
+                        }`}
+                    >
+                      Front Cam
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchFacingMode("environment")}
+                      className={`rounded-lg px-2.5 py-1 transition-all ${facingMode === "environment"
+                        ? "bg-white text-indigo-700 shadow-sm"
+                        : "text-slate-600 hover:text-slate-900"
+                        }`}
+                    >
+                      Back Cam
+                    </button>
+                  </div>
+
+                  {devices.length > 1 && (
+                    <select
+                      aria-label="Select camera device"
+                      value={selectedDeviceId}
+                      onChange={(e) => selectCameraDevice(e.target.value)}
+                      className="max-w-[165px] truncate rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-indigo-500 focus:outline-none"
+                    >
+                      {devices.map((d, idx) => (
+                        <option key={d.deviceId || idx} value={d.deviceId}>
+                          {d.label || `Camera ${idx + 1}`}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
                 <div className="relative aspect-[4/3] w-full overflow-hidden rounded-2xl bg-slate-900">
                   <video
                     ref={videoRef}
                     playsInline
                     muted
-                    className={`h-full w-full object-cover ${
-                      cameraActive ? "block" : "hidden"
-                    } ${facingMode === "user" ? "scale-x-[-1]" : ""}`}
+                    className={`h-full w-full object-cover ${cameraActive ? "block" : "hidden"
+                      } ${isMirrored ? "scale-x-[-1]" : ""}`}
                   />
                   {!cameraActive && (
                     <div className="flex h-full flex-col items-center justify-center px-5 text-center text-white">
                       <Camera className="h-8 w-8 text-indigo-300" />
                       <p className="mt-2.5 text-xs font-medium text-slate-200">
                         {cameraError ??
-                          "Open webcam to capture front & slight side angles"}
+                          "Open Back or Front camera to capture multi-angle face samples"}
                       </p>
                     </div>
                   )}
@@ -635,45 +707,60 @@ export default function StudentRegistrationPage() {
                         </div>
                       </div>
                       <div className="absolute bottom-3 inset-x-3 rounded-lg bg-slate-900/75 px-3 py-1.5 text-center text-[11px] font-medium text-white backdrop-blur-sm">
-                        Align eyes on line · Next: <strong>{nextRecommendedAngle}</strong>
+                        Align eyes on line · Next:{" "}
+                        <strong>{nextRecommendedAngle}</strong>
                       </div>
                     </>
                   )}
                 </div>
 
-                <canvas ref={canvasRef} className="hidden" />
-
                 {/* Camera Action Controls */}
                 <div className="flex flex-wrap items-center gap-2">
                   {!cameraActive ? (
-                    <button
-                      type="button"
-                      onClick={() => startCamera(facingMode)}
-                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 transition-colors"
-                    >
-                      <Camera className="h-3.5 w-3.5" />
-                      Open Camera
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => startCamera({ mode: "environment" })}
+                        disabled={cameraStarting}
+                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-60 transition-colors"
+                      >
+                        {cameraStarting && facingMode === "environment" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Camera className="h-3.5 w-3.5" />
+                        )}
+                        Back Camera
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => startCamera({ mode: "user" })}
+                        disabled={cameraStarting}
+                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors"
+                      >
+                        {cameraStarting && facingMode === "user" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Camera className="h-3.5 w-3.5 text-indigo-600" />
+                        )}
+                        Front Camera
+                      </button>
+                    </>
                   ) : (
                     <>
                       <button
                         type="button"
                         onClick={handleCaptureSample}
-                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 transition-colors"
+                        disabled={captures.length >= MAX_FACE_SAMPLES}
+                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-55 transition-colors"
                       >
                         <ScanFace className="h-3.5 w-3.5" />
-                        Capture Sample ({captures.length}/4)
+                        Capture ({captures.length}/{MAX_FACE_SAMPLES})
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          const next =
-                            facingMode === "user" ? "environment" : "user";
-                          setFacingMode(next);
-                          startCamera(next);
-                        }}
+                        onClick={() => switchFacingMode()}
                         className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-50"
-                        title="Switch camera"
+                        title="Flip Front / Back camera"
                       >
                         <FlipHorizontal className="h-4 w-4" />
                       </button>
@@ -688,6 +775,21 @@ export default function StudentRegistrationPage() {
                     </>
                   )}
 
+                  <label
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 sm:hidden"
+                    title="Capture directly from mobile rear camera"
+                  >
+                    <Smartphone className="h-3.5 w-3.5 text-indigo-600" />
+                    Rear Snap
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={handleUploadSample}
+                      className="hidden"
+                    />
+                  </label>
+
                   <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100">
                     <Upload className="h-3.5 w-3.5" />
                     Upload Photo
@@ -700,14 +802,29 @@ export default function StudentRegistrationPage() {
                   </label>
                 </div>
 
+                {captureWarning && (
+                  <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-800">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-600" />
+                    <span>{captureWarning}</span>
+                  </div>
+                )}
+
                 {/* Captured Samples Grid */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-semibold text-slate-700">
-                      Captured Face Samples ({captures.length})
+                      Captured Face Samples ({captures.length}/{MAX_FACE_SAMPLES})
                     </span>
-                    <span className="text-slate-400">
-                      Recommended: 3+ angles
+                    <span
+                      className={
+                        captures.length >= MIN_FACE_SAMPLES
+                          ? "font-semibold text-emerald-600"
+                          : "text-amber-600 font-medium"
+                      }
+                    >
+                      {captures.length >= MIN_FACE_SAMPLES
+                        ? "Ready for 512-D enrollment"
+                        : `Required: ${MIN_FACE_SAMPLES}–${MAX_FACE_SAMPLES} clear poses`}
                     </span>
                   </div>
 
@@ -766,9 +883,9 @@ export default function StudentRegistrationPage() {
                 <div className="flex items-center gap-2 rounded-xl bg-indigo-50/70 px-3 py-2 text-[11px] text-indigo-900 border border-indigo-100">
                   <ShieldCheck className="h-4 w-4 text-indigo-600 shrink-0" />
                   <span>
-                    1280-D face embeddings are extracted live using your trained{" "}
-                    <code>lfw_cnn_model.keras</code> AI service and stored
-                    privately in MongoDB Atlas.
+                    512-D L2-normalized ArcFace embeddings (
+                    <code>arcface_w600k_mbf.onnx</code>) with 5-point landmark
+                    alignment are stored privately with encrypted access.
                   </span>
                 </div>
               </>
@@ -781,7 +898,7 @@ export default function StudentRegistrationPage() {
               className="mt-2 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-sm shadow-indigo-600/25 hover:bg-indigo-700 disabled:opacity-60 transition-colors"
             >
               <UserPlus className="h-4 w-4" />
-              {submitting ? "Saving to MongoDB..." : "Save Student Registration"}
+              {submitting ? "Saving Registration..." : "Save Student Registration"}
             </button>
           </div>
         </div>
@@ -796,7 +913,7 @@ export default function StudentRegistrationPage() {
           setEditingCaptureId(null);
         }}
         onConfirmAligned={(alignedUrl) => {
-          addAlignedSample(alignedUrl);
+          void addAlignedSample(alignedUrl);
           setAlignModalOpen(false);
         }}
         title="Align Registration Face Sample"

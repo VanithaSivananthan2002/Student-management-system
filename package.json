@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "ai": "python -m uvicorn main:app --app-dir ai-service --host 127.0.0.1 --port 8000",
+    "ai": "python -m uvicorn main:app --app-dir ai-service --host 127.0.0.1 --port 8000 --reload",
     "build": "next build",
     "start": "next start",
     "lint": "next lint",

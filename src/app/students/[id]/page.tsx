@@ -7,11 +7,13 @@ import {
   ArrowLeft,
   BookOpen,
   Calendar,
+  Camera,
+  CameraOff,
   CreditCard,
-  Crop,
   Edit3,
   Eye,
   EyeOff,
+  FlipHorizontal,
   MapPin,
   Phone,
   Plus,
@@ -20,6 +22,7 @@ import {
   Upload,
 } from "lucide-react";
 import { useFaceTrack } from "@/context/FaceTrackContext";
+import { useCameraStream } from "@/hooks/useCameraStream";
 import {
   formatDateDisplay,
   formatLKR,
@@ -78,11 +81,22 @@ export default function StudentProfilePage() {
 
   // Face Data Modal
   const [faceModalOpen, setFaceModalOpen] = useState(false);
-  const [uploadedPreview, setUploadedPreview] = useState<string | undefined>(
-    undefined
-  );
+  const [faceUpdateSamples, setFaceUpdateSamples] = useState<string[]>([]);
+  const [faceUpdateError, setFaceUpdateError] = useState<string | null>(null);
+  const [faceUpdating, setFaceUpdating] = useState(false);
   const [rawProfileFace, setRawProfileFace] = useState<string | null>(null);
   const [profileAlignOpen, setProfileAlignOpen] = useState(false);
+
+  const {
+    videoRef: profileVideoRef,
+    cameraActive: profileCamActive,
+    facingMode: profileFacingMode,
+    isMirrored: profileMirrored,
+    startCamera: startProfileCam,
+    stopCamera: stopProfileCam,
+    switchFacingMode: switchProfileFacing,
+    captureFrame: captureProfileFrame,
+  } = useCameraStream("environment");
 
   if (!student) {
     return (
@@ -319,7 +333,11 @@ export default function StudentProfilePage() {
             <div className="flex flex-col gap-2">
               <button
                 type="button"
-                onClick={() => setFaceModalOpen(true)}
+                onClick={() => {
+                  setFaceUpdateError(null);
+                  setFaceUpdateSamples([]);
+                  setFaceModalOpen(true);
+                }}
                 className="w-full rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 transition-colors"
               >
                 {student.faceRegistered
@@ -733,35 +751,127 @@ export default function StudentProfilePage() {
       {/* Update Face Registration Modal */}
       <Modal
         open={faceModalOpen}
-        onClose={() => setFaceModalOpen(false)}
+        onClose={() => {
+          stopProfileCam();
+          setFaceModalOpen(false);
+        }}
         title="Update Biometric Face Registration"
-        description="Upload or refresh reference face image for embedding generation."
+        description="Capture 1–5 clear poses using Back/Front camera or upload photos for 512-D ArcFace embedding generation."
       >
         <div className="space-y-4">
-          {uploadedPreview && (
-            <div className="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-950">
-              <img
-                src={uploadedPreview}
-                alt="Aligned face sample"
-                className="mx-auto h-56 w-56 object-contain"
-              />
+          {faceUpdateError && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800">
+              {faceUpdateError}
+            </div>
+          )}
+          {profileCamActive && (
+            <div className="space-y-2.5">
+              <div className="relative aspect-[4/3] w-full overflow-hidden rounded-xl bg-slate-900">
+                <video
+                  ref={profileVideoRef}
+                  playsInline
+                  muted
+                  className={`h-full w-full object-cover ${
+                    profileMirrored ? "scale-x-[-1]" : ""
+                  }`}
+                />
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <div className="h-44 w-32 rounded-[999px] border-2 border-dashed border-indigo-400/85" />
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const frame = captureProfileFrame(0.92);
+                    if (frame) {
+                      stopProfileCam();
+                      setRawProfileFace(frame);
+                      setProfileAlignOpen(true);
+                    }
+                  }}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+                >
+                  <ScanFace className="h-3.5 w-3.5" />
+                  Capture &amp; Align
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchProfileFacing()}
+                  className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <FlipHorizontal className="h-3.5 w-3.5" />
+                  {profileFacingMode === "environment" ? "Front" : "Back"}
+                </button>
+                <button
+                  type="button"
+                  onClick={stopProfileCam}
+                  className="rounded-xl border border-slate-200 p-2 text-slate-500 hover:bg-slate-50"
+                >
+                  <CameraOff className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {faceUpdateSamples.length > 0 && !profileCamActive && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-700">
+                  Aligned Samples ({faceUpdateSamples.length}/5)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFaceUpdateSamples([]);
+                  }}
+                  className="text-rose-600 hover:underline font-medium"
+                >
+                  Clear All
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {faceUpdateSamples.map((sample, idx) => (
+                  <div
+                    key={idx}
+                    className="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-950"
+                  >
+                    <img
+                      src={sample}
+                      alt={`Sample ${idx + 1}`}
+                      className="aspect-square w-full object-contain"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {!profileCamActive && (
+            <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
-                onClick={() => {
-                  setRawProfileFace(uploadedPreview);
-                  setProfileAlignOpen(true);
-                }}
-                className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-600"
+                onClick={() => startProfileCam({ mode: "environment" })}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-indigo-700"
               >
-                <Crop className="h-3.5 w-3.5" />
-                Re-Align
+                <Camera className="h-3.5 w-3.5" />
+                Open Back Camera
+              </button>
+              <button
+                type="button"
+                onClick={() => startProfileCam({ mode: "user" })}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <Camera className="h-3.5 w-3.5 text-indigo-600" />
+                Open Front Camera
               </button>
             </div>
           )}
-          <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-indigo-200 bg-indigo-50/40 p-6 text-center hover:bg-indigo-50">
-            <Upload className="h-6 w-6 text-indigo-600" />
-            <span className="mt-2 text-xs font-semibold text-indigo-900">
-              Select Clear Front-Facing Student Photo
+
+          <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-indigo-200 bg-indigo-50/40 p-5 text-center hover:bg-indigo-50">
+            <Upload className="h-5 w-5 text-indigo-600" />
+            <span className="mt-1.5 text-xs font-semibold text-indigo-900">
+              Or Upload Student Face Photo
             </span>
             <input
               type="file"
@@ -773,23 +883,40 @@ export default function StudentProfilePage() {
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={() => setFaceModalOpen(false)}
+              onClick={() => {
+                stopProfileCam();
+                setFaceModalOpen(false);
+              }}
               className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700"
             >
               Cancel
             </button>
             <button
               type="button"
-              disabled={!uploadedPreview}
+              disabled={faceUpdateSamples.length === 0 || faceUpdating}
               onClick={async () => {
-                await updateStudentFaceData(student.id, 1, uploadedPreview, [
-                  uploadedPreview!,
-                ]);
+                setFaceUpdateError(null);
+                setFaceUpdating(true);
+                const res = await updateStudentFaceData(
+                  student.id,
+                  faceUpdateSamples.length,
+                  faceUpdateSamples[0],
+                  faceUpdateSamples
+                );
+                setFaceUpdating(false);
+                if (!res.ok) {
+                  setFaceUpdateError(
+                    res.error ?? "Failed to update 512-D face enrollment."
+                  );
+                  return;
+                }
                 setFaceModalOpen(false);
               }}
               className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
             >
-              Save Aligned Face Enrollment
+              {faceUpdating
+                ? "Generating 512-D Embeddings..."
+                : "Save Aligned Face Enrollment"}
             </button>
           </div>
         </div>
@@ -800,7 +927,9 @@ export default function StudentProfilePage() {
         rawImage={rawProfileFace}
         onClose={() => setProfileAlignOpen(false)}
         onConfirmAligned={(alignedUrl) => {
-          setUploadedPreview(alignedUrl);
+          setFaceUpdateSamples((prev) =>
+            prev.length < 5 ? [...prev, alignedUrl] : prev
+          );
           setProfileAlignOpen(false);
         }}
         title="Align Student Profile Face Photo"

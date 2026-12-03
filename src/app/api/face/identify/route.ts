@@ -40,22 +40,34 @@ export async function POST(req: NextRequest) {
     const faceServiceUrl =
       process.env.FACE_SERVICE_URL || "http://127.0.0.1:8000";
 
-    // Gather registered student 1280-D embeddings server-side only (never exposed to client!)
+    // Gather registered student 512-D ArcFace embeddings server-side only (never exposed to client!)
     const enrolledStudents = await StudentModel.find({
       faceRegistered: true,
       faceConsent: true,
     })
-      .select("studentId faceEmbedding")
+      .select("studentId +faceEmbedding +faceEmbeddings")
       .lean();
 
     const candidates = enrolledStudents
+      .map((s) => {
+        const poseEmbeddings = Array.isArray(s.faceEmbeddings)
+          ? s.faceEmbeddings.filter(
+              (vec) => Array.isArray(vec) && vec.length === 512
+            )
+          : [];
+        const centroid =
+          Array.isArray(s.faceEmbedding) && s.faceEmbedding.length === 512
+            ? s.faceEmbedding
+            : poseEmbeddings[0] ?? [];
+        return {
+          studentId: s.studentId,
+          embedding: centroid,
+          embeddings: poseEmbeddings,
+        };
+      })
       .filter(
-        (s) => Array.isArray(s.faceEmbedding) && s.faceEmbedding.length > 0
-      )
-      .map((s) => ({
-        studentId: s.studentId,
-        embedding: s.faceEmbedding,
-      }));
+        (c) => c.embedding.length === 512 || c.embeddings.length > 0
+      );
 
     const nowLabel = new Date().toLocaleString("en-GB", {
       year: "numeric",
@@ -156,12 +168,15 @@ export async function POST(req: NextRequest) {
         status: "no_match",
         confidence:
           confidencePct > 0 ? Number(confidencePct.toFixed(1)) : undefined,
-        lfwPrediction: aiData.lfwPrediction ?? null,
+        cosineSimilarity:
+          typeof aiData.cosineSimilarity === "number"
+            ? aiData.cosineSimilarity
+            : undefined,
         enrolledEmbeddingsCount: candidates.length,
         message:
           candidates.length === 0
-            ? "No students have generated 1280-D AI face embeddings yet. Enroll a student's face on Register Student or Student Profile while the AI service is running."
-            : "No matching student found. Please try again or search manually.",
+            ? "Student Not Found — no enrolled 512-D ArcFace student embeddings found in MongoDB."
+            : "Student Not Found",
         log: {
           id: String(log._id),
           studentId: null,
@@ -183,8 +198,7 @@ export async function POST(req: NextRequest) {
     if (!matchedStu) {
       return NextResponse.json({
         status: "no_match",
-        message:
-          "No matching student found. Please try again or search manually.",
+        message: "Student Not Found",
       });
     }
 
@@ -223,7 +237,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       status: "matched",
       confidence: Number(confidencePct.toFixed(1)),
-      lfwPrediction: aiData.lfwPrediction ?? null,
+      cosineSimilarity:
+        typeof aiData.cosineSimilarity === "number"
+          ? aiData.cosineSimilarity
+          : undefined,
+      uncertain: Boolean(aiData.uncertain),
       student: {
         id: String(matchedStu._id),
         studentId: matchedStu.studentId,

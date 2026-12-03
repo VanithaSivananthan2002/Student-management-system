@@ -8,7 +8,6 @@ import {
   BookOpen,
   ClipboardCheck,
   CreditCard,
-  Database,
   Home,
   LayoutDashboard,
   Loader2,
@@ -16,7 +15,6 @@ import {
   Menu,
   ScanFace,
   ShieldCheck,
-  Sparkles,
   Trash2,
   UserPlus,
   Users,
@@ -60,7 +58,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     dbError,
     students,
     logout,
-    seedDemoData,
     clearDemoData,
   } = useFaceTrack();
 
@@ -73,7 +70,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return <>{children}</>;
   }
 
-  const realCount = students.filter((s) => !s.isDemo).length;
   const demoCount = students.filter((s) => s.isDemo).length;
 
   const isRouteActive = (href: string) => {
@@ -87,11 +83,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return pathname === href || pathname.startsWith(`${href}/`);
   };
 
-  const handleSeedAction = async (action: "seed" | "clear") => {
+  const handleClearDemo = async () => {
     setSeedBusy(true);
     setSeedMessage(null);
-    const res =
-      action === "seed" ? await seedDemoData() : await clearDemoData();
+    const res = await clearDemoData();
     setSeedBusy(false);
     setSeedMessage(res.ok ? res.message ?? "Done!" : res.error ?? "Error");
     setTimeout(() => setSeedMessage(null), 3500);
@@ -108,14 +103,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         >
           <FaceTrackLogo size="md" />
           <div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-base font-bold tracking-tight text-slate-900">
-                FaceTrack
-              </span>
-              <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-700">
-                Live DB
-              </span>
-            </div>
+            <span className="text-base font-bold tracking-tight text-slate-900">
+              FaceTrack
+            </span>
             <p className="text-xs text-slate-500">Smart Student Finder</p>
           </div>
         </Link>
@@ -180,63 +170,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </nav>
 
-      {/* MongoDB Atlas Status & Demo Separation Controls */}
-      <div className="border-t border-slate-100 p-4">
-        <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900">
-              <Database className="h-3.5 w-3.5 text-emerald-600" />
-              MongoDB Atlas
-            </span>
-            <span
-              className="h-2 w-2 rounded-full bg-emerald-500"
-              title="Connected to facetrack database"
-            />
-          </div>
-
-          <div className="flex items-center justify-between text-[11px] text-slate-600">
-            <span>
-              Real Students: <strong>{realCount}</strong>
-            </span>
-            <span>
-              Demo Records: <strong>{demoCount}</strong>
-            </span>
-          </div>
-
+      {/* Optional Demo Cleanup Control (shown only if demo records exist) */}
+      {(demoCount > 0 || seedMessage) && currentUser?.role === "Admin" && (
+        <div className="border-t border-slate-100 p-4 space-y-2">
           {seedMessage && (
-            <p className="rounded-lg bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-800">
+            <p className="rounded-lg bg-indigo-50 px-2.5 py-1.5 text-[11px] font-medium text-indigo-800">
               {seedMessage}
             </p>
           )}
-
-          {currentUser?.role === "Admin" && (
-            <div className="flex gap-1.5 pt-0.5">
-              <button
-                type="button"
-                disabled={seedBusy}
-                onClick={() => handleSeedAction("seed")}
-                className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
-                title="Load sample demo records (tagged isDemo: true)"
-              >
-                <Sparkles className="h-3 w-3 text-indigo-600" />
-                Seed Demo
-              </button>
-              {demoCount > 0 && (
-                <button
-                  type="button"
-                  disabled={seedBusy}
-                  onClick={() => handleSeedAction("clear")}
-                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-rose-200 bg-white px-2 py-1.5 text-[11px] font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50"
-                  title="Remove only demo records while keeping real students"
-                >
-                  <Trash2 className="h-3 w-3" />
-                  Clear Demo
-                </button>
-              )}
-            </div>
+          {demoCount > 0 && (
+            <button
+              type="button"
+              disabled={seedBusy}
+              onClick={handleClearDemo}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50"
+              title="Remove demo records while keeping real students"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Clear Demo Data ({demoCount})
+            </button>
           )}
         </div>
-      </div>
+      )}
     </div>
   );
 
@@ -282,14 +237,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Menu className="h-5 w-5" />
             </button>
             <div className="hidden sm:flex items-center gap-2 text-xs text-slate-500">
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 font-medium text-emerald-800 ring-1 ring-inset ring-emerald-600/20">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                MongoDB Atlas Connected
-              </span>
-              <span className="hidden md:inline text-slate-400">·</span>
-              <span className="hidden md:inline text-slate-500">
-                Currency: Sri Lankan Rupee (LKR / Rs.)
-              </span>
+              <span>Currency: Sri Lankan Rupee (LKR / Rs.)</span>
             </div>
           </div>
 
@@ -341,7 +289,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="flex h-64 flex-col items-center justify-center gap-2 text-slate-500">
               <Loader2 className="h-7 w-7 animate-spin text-indigo-600" />
               <span className="text-xs font-medium">
-                Loading live data from MongoDB Atlas...
+                Loading workspace...
               </span>
             </div>
           ) : (

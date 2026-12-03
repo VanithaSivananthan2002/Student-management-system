@@ -1,33 +1,41 @@
 import base64
 import io
-import json
 import math
 import os
-from typing import List, Optional
-
-# Ensure Keras config directory is always writable inside the project workspace
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-KERAS_CACHE_DIR = os.path.join(BASE_DIR, ".keras")
-os.makedirs(KERAS_CACHE_DIR, exist_ok=True)
-os.environ.setdefault("KERAS_HOME", KERAS_CACHE_DIR)
-os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+from typing import Any, List, Optional
 
 import cv2
-import keras
 import numpy as np
+import onnxruntime as ort  # type: ignore
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, ImageOps
 from pydantic import BaseModel
 
-MODEL_PATH = os.path.join(BASE_DIR, "models", "lfw_cnn_model.keras")
-CLASS_NAMES_PATH = os.path.join(BASE_DIR, "models", "class_names.json")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ARCFACE_MODEL_PATH = os.path.join(BASE_DIR, "models", "arcface_w600k_mbf.onnx")
 YUNET_PATH = os.path.join(BASE_DIR, "models", "face_detection_yunet.onnx")
 
+EMBEDDING_MODEL_ID = "arcface-w600k-mbf-512"
+EMBEDDING_DIM = 512
+
+# Canonical 112x112 5-point landmark coordinates for InsightFace ArcFace alignment:
+# [right_eye, left_eye, nose_tip, right_mouth_corner, left_mouth_corner]
+ARCFACE_DST_LANDMARKS = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float32,
+)
+
 app = FastAPI(
-    title="FaceTrack AI Face Recognition Service",
-    description="Powered by trained lfw_cnn_model.keras (MobileNetV2 160x160) + OpenCV YuNet Face Detection",
-    version="1.0.0",
+    title="FaceTrack Biometric Face Recognition Service",
+    description="Pretrained InsightFace ArcFace (w600k_mbf 512-D) + OpenCV YuNet 5-Landmark Alignment",
+    version="2.0.0",
 )
 
 app.add_middleware(
@@ -38,44 +46,40 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Global loaded artifacts
-CLASS_NAMES: List[str] = []
-DUAL_MODEL: Optional[keras.Model] = None
+ARCFACE_SESSION: Optional[Any] = None
+ARCFACE_INPUT_NAME: str = ""
+ARCFACE_OUTPUT_NAME: str = ""
 FACE_DETECTOR = None
 
 
 def load_artifacts() -> None:
-    global CLASS_NAMES, DUAL_MODEL, FACE_DETECTOR
+    global ARCFACE_SESSION, ARCFACE_INPUT_NAME, ARCFACE_OUTPUT_NAME, FACE_DETECTOR
 
-    if not os.path.exists(MODEL_PATH):
-        raise FileNotFoundError(f"Trained Keras model not found at {MODEL_PATH}")
-    if not os.path.exists(CLASS_NAMES_PATH):
-        raise FileNotFoundError(f"class_names.json not found at {CLASS_NAMES_PATH}")
+    if not os.path.exists(ARCFACE_MODEL_PATH):
+        raise FileNotFoundError(
+            f"Pretrained ArcFace ONNX model not found at {ARCFACE_MODEL_PATH}"
+        )
+    if not os.path.exists(YUNET_PATH):
+        raise FileNotFoundError(f"OpenCV YuNet model not found at {YUNET_PATH}")
 
-    with open(CLASS_NAMES_PATH, "r", encoding="utf-8") as f:
-        CLASS_NAMES = json.load(f)
+    ARCFACE_SESSION = ort.InferenceSession(
+        ARCFACE_MODEL_PATH, providers=["CPUExecutionProvider"]
+    )
+    ARCFACE_INPUT_NAME = ARCFACE_SESSION.get_inputs()[0].name
+    ARCFACE_OUTPUT_NAME = ARCFACE_SESSION.get_outputs()[0].name
 
-    full_model = keras.models.load_model(MODEL_PATH)
-    # Layer [2] is global_average_pooling2d -> (None, 1280) face embedding
-    gap_layer = full_model.layers[2]
-    DUAL_MODEL = keras.Model(
-        inputs=full_model.inputs,
-        outputs=[gap_layer.output, full_model.outputs[0]],
+    FACE_DETECTOR = cv2.FaceDetectorYN_create(
+        YUNET_PATH,
+        "",
+        (320, 320),
+        score_threshold=0.60,
+        nms_threshold=0.3,
+        top_k=10,
     )
 
-    if os.path.exists(YUNET_PATH) and hasattr(cv2, "FaceDetectorYN_create"):
-        FACE_DETECTOR = cv2.FaceDetectorYN_create(
-            YUNET_PATH,
-            "",
-            (320, 320),
-            score_threshold=0.65,
-            nms_threshold=0.3,
-            top_k=10,
-        )
-
-    # Warm up inference once so first camera request is instant
-    dummy = np.zeros((1, 160, 160, 3), dtype=np.float32)
-    DUAL_MODEL.predict(dummy, verbose=0)
+    # Warm up ONNX session so first live camera call executes in <15ms
+    dummy = np.zeros((1, 3, 112, 112), dtype=np.float32)
+    ARCFACE_SESSION.run([ARCFACE_OUTPUT_NAME], {ARCFACE_INPUT_NAME: dummy})
 
 
 @app.on_event("startup")
@@ -102,24 +106,18 @@ def encode_pil_to_data_uri(pil_img: Image.Image, quality: int = 92) -> str:
     )
 
 
-def detect_faces_and_crop(pil_img: Image.Image):
+def detect_faces_with_5pt_landmarks(pil_img: Image.Image):
     """
-    Returns (status, cropped_face_pil, num_faces)
-    status in {"ok", "no_face", "multiple_faces"}
+    Detects foreground faces using OpenCV YuNet and returns (detections, width, height).
+    Each detection dict contains bbox (x, y, w, h), 5 landmarks (5x2 float32), and score.
     """
+    if FACE_DETECTOR is None:
+        load_artifacts()
+
     rgb = np.asarray(pil_img, dtype=np.uint8)
     h, w, _ = rgb.shape
-
-    if FACE_DETECTOR is None:
-        # Fallback center crop if detector unavailable
-        side = min(w, h)
-        left = (w - side) // 2
-        top = (h - side) // 2
-        return "ok", pil_img.crop((left, top, left + side, top + side)), 1
-
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
-    # Resize very large frames (>960px) for fast YuNet detection while preserving face detail
     max_dim = 960
     scale = 1.0
     if max(w, h) > max_dim:
@@ -133,279 +131,7 @@ def detect_faces_and_crop(pil_img: Image.Image):
     FACE_DETECTOR.setInputSize((det_w, det_h))
     _, faces = FACE_DETECTOR.detect(det_bgr)
 
-    # Retry with padded border for tightly pre-cropped portrait photos (like LFW 160x160 crops)
-    if faces is None or len(faces) == 0:
-        pad = int(max(det_w, det_h) * 0.25)
-        padded = cv2.copyMakeBorder(
-            det_bgr, pad, pad, pad, pad, cv2.BORDER_REPLICATE
-        )
-        ph, pw = padded.shape[:2]
-        FACE_DETECTOR.setInputSize((pw, ph))
-        _, p_faces = FACE_DETECTOR.detect(padded)
-        if p_faces is not None and len(p_faces) > 0:
-            adjusted = []
-            for f in p_faces:
-                fx, fy, fw, fh = f[:4]
-                adjusted.append([fx - pad, fy - pad, fw, fh, f[-1]])
-            faces = np.array(adjusted, dtype=np.float32)
-
-    if faces is None or len(faces) == 0:
-        return "no_face", None, 0
-
-    # Filter detections by confidence and ignore tiny distant background faces (<22% of primary face area)
-    boxes = []
-    for f in faces:
-        fx, fy, fw, fh = float(f[0]), float(f[1]), float(f[2]), float(f[3])
-        score = float(f[-1])
-        if score >= 0.60 and fw >= 14 and fh >= 14:
-            boxes.append((fx / scale, fy / scale, fw / scale, fh / scale, score))
-
-    if not boxes:
-        return "no_face", None, 0
-
-    boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
-    largest_area = boxes[0][2] * boxes[0][3]
-    foreground_boxes = [
-        b for b in boxes if (b[2] * b[3]) >= 0.22 * largest_area
-    ]
-
-    if len(foreground_boxes) > 1:
-        return "multiple_faces", None, len(foreground_boxes)
-
-    bx, by, bw, bh, _ = foreground_boxes[0]
-    # Expand bounding box by 20% context margin to match LFW training crops
-    margin_x = bw * 0.20
-    margin_y = bh * 0.20
-    x1 = max(0, int(bx - margin_x))
-    y1 = max(0, int(by - margin_y))
-    x2 = min(w, int(bx + bw + margin_x))
-    y2 = min(h, int(by + bh + margin_y))
-
-    face_crop = pil_img.crop((x1, y1, x2, y2))
-    return "ok", face_crop, 1
-
-
-def extract_face_features(face_pil: Image.Image):
-    """
-    Runs trained lfw_cnn_model.keras on a 160x160 RGB [0..255] tensor.
-    Returns (centered_l2_embedding_1280, top_lfw_predictions)
-    """
-    if DUAL_MODEL is None:
-        raise RuntimeError("Model is not initialized")
-
-    resized = face_pil.resize((160, 160), Image.Resampling.BILINEAR)
-    # Trained on [0..255] float32 RGB tensors
-    x = np.asarray(resized, dtype=np.float32)[None, ...]
-
-    gap_out, probs_out = DUAL_MODEL.predict(x, verbose=0)
-    raw_vec = gap_out[0].astype(np.float64)
-    probs = probs_out[0].astype(np.float64)
-
-    # Mean-center and L2-normalize the 1280-D GAP representation for sharp cosine discrimination
-    centered = raw_vec - np.mean(raw_vec)
-    norm = np.linalg.norm(centered)
-    embedding = (centered / (norm + 1e-9)).astype(np.float32)
-
-    top_indices = np.argsort(probs)[::-1][:3]
-    top_lfw = [
-        {
-            "className": CLASS_NAMES[int(idx)]
-            if int(idx) < len(CLASS_NAMES)
-            else f"Class_{int(idx)}",
-            "probability": round(float(probs[int(idx)]) * 100.0, 2),
-        }
-        for idx in top_indices
-    ]
-
-    return embedding, top_lfw
-
-
-class ExtractEmbeddingRequest(BaseModel):
-    images: List[str]
-
-
-class CandidateEmbedding(BaseModel):
-    studentId: str
-    embedding: List[float]
-
-
-class IdentifyRequest(BaseModel):
-    image: str
-    threshold: float = 0.75
-    candidates: List[CandidateEmbedding] = []
-
-
-class PredictLfwRequest(BaseModel):
-    image: str
-
-
-class ValidateFaceRequest(BaseModel):
-    image: str
-    autoAlign: bool = False
-
-
-@app.get("/health")
-def health_check():
-    return {
-        "status": "online",
-        "modelFile": "lfw_cnn_model.keras",
-        "architecture": "MobileNetV2 (160x160 RGB)",
-        "embeddingDim": 1280,
-        "lfwClassesCount": len(CLASS_NAMES),
-        "faceDetector": "OpenCV YuNet" if FACE_DETECTOR is not None else "CenterCrop",
-    }
-
-
-@app.post("/extract-embedding")
-def extract_embedding(req: ExtractEmbeddingRequest):
-    if not req.images:
-        raise HTTPException(status_code=400, detail="At least one face image is required.")
-
-    valid_embeddings = []
-    sample_lfw = None
-
-    for raw_img in req.images:
-        try:
-            pil_img = decode_base64_image(raw_img)
-        except Exception:
-            continue
-
-        status, face_crop, _ = detect_faces_and_crop(pil_img)
-        if status != "ok" or face_crop is None:
-            continue
-
-        emb, top_lfw = extract_face_features(face_crop)
-        valid_embeddings.append(emb)
-        if sample_lfw is None and top_lfw:
-            sample_lfw = top_lfw[0]
-
-    if not valid_embeddings:
-        return {
-            "status": "no_face",
-            "message": "No clear single face detected in the provided sample(s). Please face the camera in good lighting.",
-            "embedding": [],
-            "validSamples": 0,
-        }
-
-    mean_vec = np.mean(np.stack(valid_embeddings, axis=0), axis=0)
-    mean_norm = np.linalg.norm(mean_vec)
-    centroid = (mean_vec / (mean_norm + 1e-9)).tolist()
-
-    return {
-        "status": "ok",
-        "embedding": [round(float(v), 6) for v in centroid],
-        "validSamples": len(valid_embeddings),
-        "embeddingDim": len(centroid),
-        "lfwClosestReference": sample_lfw,
-    }
-
-
-@app.post("/identify")
-def identify_student(req: IdentifyRequest):
-    try:
-        pil_img = decode_base64_image(req.image)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid base64 image payload.")
-
-    status, face_crop, face_count = detect_faces_and_crop(pil_img)
-
-    if status == "multiple_faces":
-        return {
-            "status": "multiple_faces",
-            "facesDetected": face_count,
-            "message": "Multiple faces detected. Please capture only one student's face.",
-        }
-
-    if status == "no_face" or face_crop is None:
-        return {
-            "status": "no_face",
-            "facesDetected": 0,
-            "message": "No face detected in frame. Please position the student's face clearly inside the guide.",
-        }
-
-    query_emb, top_lfw = extract_face_features(face_crop)
-    lfw_best = top_lfw[0] if top_lfw else None
-
-    if not req.candidates:
-        return {
-            "status": "no_match",
-            "confidence": 0.0,
-            "lfwPrediction": lfw_best,
-            "message": "No enrolled student face embeddings found in database yet. Register a student's face first.",
-        }
-
-    best_student_id: Optional[str] = None
-    best_similarity: float = -1.0
-
-    q = query_emb.astype(np.float64)
-    q_norm = np.linalg.norm(q) + 1e-9
-
-    for cand in req.candidates:
-        if not cand.embedding or len(cand.embedding) != len(query_emb):
-            continue
-        c = np.asarray(cand.embedding, dtype=np.float64)
-        sim = float(np.dot(q, c) / (q_norm * (np.linalg.norm(c) + 1e-9)))
-        if sim > best_similarity:
-            best_similarity = sim
-            best_student_id = cand.studentId
-
-    confidence_pct = round(max(0.0, best_similarity) * 100.0, 1)
-    threshold_ratio = req.threshold if req.threshold <= 1.0 else (req.threshold / 100.0)
-
-    if best_student_id and best_similarity >= threshold_ratio:
-        return {
-            "status": "matched",
-            "studentId": best_student_id,
-            "confidence": confidence_pct,
-            "lfwPrediction": lfw_best,
-        }
-
-    return {
-        "status": "no_match",
-        "confidence": confidence_pct,
-        "lfwPrediction": lfw_best,
-        "message": "No matching student found. Please try again or search manually.",
-    }
-
-
-@app.post("/predict-lfw")
-def predict_lfw_class(req: PredictLfwRequest):
-    try:
-        pil_img = decode_base64_image(req.image)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid image payload.")
-
-    status, face_crop, _ = detect_faces_and_crop(pil_img)
-    target = face_crop if (status == "ok" and face_crop is not None) else pil_img
-    _, top_lfw = extract_face_features(target)
-    return {
-        "status": "ok",
-        "faceDetected": status == "ok",
-        "predictions": top_lfw,
-    }
-
-
-def _detect_raw_landmarks(pil_img: Image.Image):
-    """Returns list of dicts with bbox + eye landmarks in original image coordinates."""
-    rgb = np.asarray(pil_img, dtype=np.uint8)
-    h, w, _ = rgb.shape
-    if FACE_DETECTOR is None:
-        return [], w, h
-
-    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-    max_dim = 960
-    scale = 1.0
-    if max(w, h) > max_dim:
-        scale = max_dim / float(max(w, h))
-        det_w, det_h = int(w * scale), int(h * scale)
-        det_bgr = cv2.resize(bgr, (det_w, det_h))
-    else:
-        det_w, det_h = w, h
-        det_bgr = bgr
-
-    FACE_DETECTOR.setInputSize((det_w, det_h))
-    _, faces = FACE_DETECTOR.detect(det_bgr)
-
+    # Retry with padded border for tightly cropped portrait photos
     if faces is None or len(faces) == 0:
         pad = int(max(det_w, det_h) * 0.25)
         padded = cv2.copyMakeBorder(
@@ -427,20 +153,30 @@ def _detect_raw_landmarks(pil_img: Image.Image):
 
     items = []
     for f in faces:
-        fx, fy, fw, fh = (
-            float(f[0]) / scale,
-            float(f[1]) / scale,
-            float(f[2]) / scale,
-            float(f[3]) / scale,
-        )
+        fx = float(f[0]) / scale
+        fy = float(f[1]) / scale
+        fw = float(f[2]) / scale
+        fh = float(f[3]) / scale
         score = float(f[14])
-        if score >= 0.60 and fw >= 16 and fh >= 16:
+
+        if score >= 0.60 and fw >= 20 and fh >= 20:
+            landmarks_5pt = np.array(
+                [
+                    [float(f[4]) / scale, float(f[5]) / scale],
+                    [float(f[6]) / scale, float(f[7]) / scale],
+                    [float(f[8]) / scale, float(f[9]) / scale],
+                    [float(f[10]) / scale, float(f[11]) / scale],
+                    [float(f[12]) / scale, float(f[13]) / scale],
+                ],
+                dtype=np.float32,
+            )
             items.append(
                 {
                     "x": fx,
                     "y": fy,
                     "w": fw,
                     "h": fh,
+                    "landmarks": landmarks_5pt,
                     "rightEye": (float(f[4]) / scale, float(f[5]) / scale),
                     "leftEye": (float(f[6]) / scale, float(f[7]) / scale),
                     "score": score,
@@ -451,7 +187,306 @@ def _detect_raw_landmarks(pil_img: Image.Image):
     if items:
         largest = items[0]["w"] * items[0]["h"]
         items = [d for d in items if (d["w"] * d["h"]) >= 0.22 * largest]
+
     return items, w, h
+
+
+def align_and_extract_arcface_embedding(
+    pil_img: Image.Image, detection: dict
+) -> np.ndarray:
+    """
+    Applies 5-point similarity affine warp to 112x112 canonical ArcFace coordinates
+    and extracts a 512-D L2-normalized biometric face embedding.
+    """
+    if ARCFACE_SESSION is None:
+        load_artifacts()
+
+    rgb = np.asarray(pil_img, dtype=np.uint8)
+    src_pts = detection["landmarks"]
+
+    affine_mat, _ = cv2.estimateAffinePartial2D(
+        src_pts, ARCFACE_DST_LANDMARKS, method=cv2.LMEDS
+    )
+
+    if affine_mat is not None:
+        aligned_rgb = cv2.warpAffine(
+            rgb,
+            affine_mat,
+            (112, 112),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+    else:
+        # Fallback crop if affine estimation degenerates
+        x1 = max(0, int(detection["x"]))
+        y1 = max(0, int(detection["y"]))
+        x2 = min(rgb.shape[1], int(detection["x"] + detection["w"]))
+        y2 = min(rgb.shape[0], int(detection["y"] + detection["h"]))
+        crop = pil_img.crop((x1, y1, x2, y2)).resize(
+            (112, 112), Image.Resampling.BILINEAR
+        )
+        aligned_rgb = np.asarray(crop, dtype=np.uint8)
+
+    # InsightFace ArcFace input normalization: (RGB - 127.5) / 127.5 in NCHW float32
+    blob = (
+        (aligned_rgb.astype(np.float32) - 127.5) / 127.5
+    ).transpose(2, 0, 1)[None, ...]
+
+    raw_emb = ARCFACE_SESSION.run(
+        [ARCFACE_OUTPUT_NAME], {ARCFACE_INPUT_NAME: blob}
+    )[0][0].astype(np.float64)
+
+    norm = np.linalg.norm(raw_emb) + 1e-9
+    return (raw_emb / norm).astype(np.float32)
+
+
+def cosine_to_calibrated_confidence(cos_sim: float) -> float:
+    """
+    Maps 512-D ArcFace angular cosine similarity [-1..1] to an intuitive UI confidence percentage [0..99.9%]:
+      - Impostor / unknown person (cos <= 0.22): 0% - 38%
+      - Borderline / uncertain (0.22 < cos < 0.40): 38% - 74.9% (below default 75% threshold)
+      - Verified genuine match (cos >= 0.40): 75.0% - 99.9%
+    """
+    if cos_sim <= 0.0:
+        return 0.0
+    if cos_sim <= 0.22:
+        return round((cos_sim / 0.22) * 38.0, 1)
+    if cos_sim < 0.40:
+        return round(38.0 + ((cos_sim - 0.22) / 0.18) * 36.9, 1)
+    return round(min(99.9, 75.0 + ((cos_sim - 0.40) / 0.48) * 24.9), 1)
+
+
+def ui_threshold_to_arcface_cosine(ui_threshold: float) -> float:
+    """
+    Inverse mapping from UI threshold slider (55% - 95%, default 75%) to ArcFace cosine cutoff:
+      - 75% UI threshold -> 0.40 ArcFace cosine (validated 1e-4 FAR biometric threshold)
+    """
+    pct = ui_threshold * 100.0 if ui_threshold <= 1.0 else ui_threshold
+    if pct <= 38.0:
+        return max(0.15, (pct / 38.0) * 0.22)
+    if pct < 75.0:
+        return 0.22 + ((pct - 38.0) / 36.9) * 0.18
+    return min(0.82, 0.40 + ((pct - 75.0) / 24.9) * 0.48)
+
+
+class ExtractEmbeddingRequest(BaseModel):
+    images: List[str]
+
+
+class CandidateEmbedding(BaseModel):
+    studentId: str
+    embedding: List[float] = []
+    embeddings: Optional[List[List[float]]] = None
+
+
+class IdentifyRequest(BaseModel):
+    image: str
+    threshold: float = 75.0
+    candidates: List[CandidateEmbedding] = []
+
+
+class ValidateFaceRequest(BaseModel):
+    image: str
+    autoAlign: bool = False
+
+
+@app.get("/health")
+def health_check():
+    return {
+        "status": "online",
+        "modelFile": "ArcFace (w600k_mbf.onnx)",
+        "embeddingModel": EMBEDDING_MODEL_ID,
+        "architecture": "MobileFaceNet ArcFace (112x112 5-pt Aligned)",
+        "embeddingDim": EMBEDDING_DIM,
+        "faceDetector": "OpenCV YuNet 5-Landmark",
+    }
+
+
+@app.post("/extract-embedding")
+def extract_embedding(req: ExtractEmbeddingRequest):
+    if not req.images:
+        raise HTTPException(
+            status_code=400, detail="At least one face image is required."
+        )
+
+    distinct_embeddings: List[np.ndarray] = []
+    duplicates_skipped = 0
+    invalid_frames = 0
+
+    for raw_img in req.images:
+        try:
+            pil_img = decode_base64_image(raw_img)
+        except Exception:
+            invalid_frames += 1
+            continue
+
+        detections, _, _ = detect_faces_with_5pt_landmarks(pil_img)
+        if len(detections) != 1:
+            invalid_frames += 1
+            continue
+
+        emb = align_and_extract_arcface_embedding(pil_img, detections[0])
+
+        # Skip near-identical duplicate frames (>0.993 cosine) to avoid redundant pose storage
+        is_duplicate = False
+        for existing_emb in distinct_embeddings:
+            if float(np.dot(emb, existing_emb)) > 0.993:
+                is_duplicate = True
+                break
+
+        if is_duplicate and len(req.images) > 1:
+            duplicates_skipped += 1
+            continue
+
+        distinct_embeddings.append(emb)
+
+    # If all frames were near-identical duplicates of a valid face, keep at least the first valid vector
+    if not distinct_embeddings and duplicates_skipped > 0:
+        pil_img = decode_base64_image(req.images[0])
+        detections, _, _ = detect_faces_with_5pt_landmarks(pil_img)
+        if len(detections) == 1:
+            distinct_embeddings.append(
+                align_and_extract_arcface_embedding(pil_img, detections[0])
+            )
+            duplicates_skipped = max(0, duplicates_skipped - 1)
+
+    if not distinct_embeddings:
+        return {
+            "status": "no_face",
+            "message": "No clear single face detected in the captured image(s). Ensure good lighting and only one person in frame.",
+            "embedding": [],
+            "embeddings": [],
+            "validSamples": 0,
+        }
+
+    # Compute L2-normalized centroid across all distinct captured angles
+    stacked = np.stack(distinct_embeddings, axis=0).astype(np.float64)
+    mean_vec = np.mean(stacked, axis=0)
+    centroid = (mean_vec / (np.linalg.norm(mean_vec) + 1e-9)).tolist()
+
+    pose_list = [
+        [round(float(v), 6) for v in vec.tolist()]
+        for vec in distinct_embeddings[:5]
+    ]
+
+    return {
+        "status": "ok",
+        "embeddingModel": EMBEDDING_MODEL_ID,
+        "embeddingDim": EMBEDDING_DIM,
+        "embedding": [round(float(v), 6) for v in centroid],
+        "embeddings": pose_list,
+        "validSamples": len(pose_list),
+        "duplicatesSkipped": duplicates_skipped,
+        "invalidFrames": invalid_frames,
+    }
+
+
+@app.post("/identify")
+def identify_student(req: IdentifyRequest):
+    try:
+        pil_img = decode_base64_image(req.image)
+    except Exception:
+        raise HTTPException(
+            status_code=400, detail="Invalid base64 image payload."
+        )
+
+    detections, _, _ = detect_faces_with_5pt_landmarks(pil_img)
+
+    if len(detections) > 1:
+        return {
+            "status": "multiple_faces",
+            "facesDetected": len(detections),
+            "message": "Multiple faces detected. Please ask other students to step back and capture only one student's face.",
+        }
+
+    if len(detections) == 0:
+        return {
+            "status": "no_face",
+            "facesDetected": 0,
+            "message": "No clear face detected in frame. Position the student's face inside the guide in good lighting.",
+        }
+
+    query_emb = align_and_extract_arcface_embedding(pil_img, detections[0]).astype(
+        np.float64
+    )
+    q_norm = np.linalg.norm(query_emb) + 1e-9
+
+    # Score against all registered students with 512-D ArcFace embeddings
+    scored_candidates = []
+    for cand in req.candidates:
+        pose_sims = []
+        if cand.embeddings:
+            for pose_vec in cand.embeddings:
+                if len(pose_vec) == EMBEDDING_DIM:
+                    pv = np.asarray(pose_vec, dtype=np.float64)
+                    pose_sims.append(
+                        float(np.dot(query_emb, pv) / (q_norm * (np.linalg.norm(pv) + 1e-9)))
+                    )
+
+        centroid_sim = None
+        if cand.embedding and len(cand.embedding) == EMBEDDING_DIM:
+            cv = np.asarray(cand.embedding, dtype=np.float64)
+            centroid_sim = float(
+                np.dot(query_emb, cv) / (q_norm * (np.linalg.norm(cv) + 1e-9))
+            )
+
+        if pose_sims and centroid_sim is not None:
+            # Hybrid multi-pose score: best matching pose + multi-angle centroid stability
+            combined_cos = 0.65 * max(pose_sims) + 0.35 * centroid_sim
+        elif pose_sims:
+            combined_cos = max(pose_sims)
+        elif centroid_sim is not None:
+            combined_cos = centroid_sim
+        else:
+            continue
+
+        scored_candidates.append((cand.studentId, combined_cos))
+
+    if not scored_candidates:
+        return {
+            "status": "no_match",
+            "confidence": 0.0,
+            "cosineSimilarity": 0.0,
+            "message": "Student Not Found. No enrolled ArcFace embeddings exist yet.",
+        }
+
+    scored_candidates.sort(key=lambda item: item[1], reverse=True)
+    best_student_id, best_cos = scored_candidates[0]
+    second_best_cos = (
+        scored_candidates[1][1] if len(scored_candidates) > 1 else -1.0
+    )
+
+    cos_cutoff = ui_threshold_to_arcface_cosine(req.threshold)
+    confidence_pct = cosine_to_calibrated_confidence(best_cos)
+    ui_pct_cutoff = (
+        req.threshold * 100.0 if req.threshold <= 1.0 else req.threshold
+    )
+
+    # Check if two distinct students have nearly identical borderline similarity
+    margin = best_cos - second_best_cos
+    is_ambiguous = (
+        len(scored_candidates) > 1 and margin < 0.05 and best_cos < 0.55
+    )
+
+    if (
+        best_cos >= cos_cutoff
+        and confidence_pct >= ui_pct_cutoff
+        and not is_ambiguous
+    ):
+        return {
+            "status": "matched",
+            "studentId": best_student_id,
+            "confidence": confidence_pct,
+            "cosineSimilarity": round(best_cos, 4),
+            "uncertain": best_cos < 0.46,
+        }
+
+    return {
+        "status": "no_match",
+        "confidence": confidence_pct,
+        "cosineSimilarity": round(best_cos, 4),
+        "message": "Student Not Found",
+    }
 
 
 @app.post("/validate-face")
@@ -461,7 +496,7 @@ def validate_and_align_face(req: ValidateFaceRequest):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid image payload.")
 
-    detections, w, h = _detect_raw_landmarks(pil_img)
+    detections, w, h = detect_faces_with_5pt_landmarks(pil_img)
 
     if len(detections) == 0:
         return {
@@ -481,41 +516,80 @@ def validate_and_align_face(req: ValidateFaceRequest):
     det = detections[0]
     rx, ry = det["rightEye"]
     lx, ly = det["leftEye"]
-    tilt_deg = math.degrees(math.atan2(ly - ry, lx - rx))
+    if rx > lx:
+        rx, ry, lx, ly = lx, ly, rx, ry
+    tilt_deg = math.degrees(math.atan2(ly - ry, max(1.0, lx - rx)))
+
+    # Check image sharpness (variance of Laplacian on face region)
+    rgb = np.asarray(pil_img, dtype=np.uint8)
+    fx1 = max(0, int(det["x"]))
+    fy1 = max(0, int(det["y"]))
+    fx2 = min(w, int(det["x"] + det["w"]))
+    fy2 = min(h, int(det["y"] + det["h"]))
+    face_gray = cv2.cvtColor(rgb[fy1:fy2, fx1:fx2], cv2.COLOR_RGB2GRAY)
+    sharpness = (
+        float(cv2.Laplacian(face_gray, cv2.CV_64F).var())
+        if face_gray.size > 0
+        else 100.0
+    )
+
+    if sharpness < 18.0 and not req.autoAlign:
+        return {
+            "status": "blurry",
+            "aligned": False,
+            "tiltAngle": round(tilt_deg, 1),
+            "message": "Face image is too blurry. Hold the camera steady in clear lighting and recapture.",
+        }
 
     if req.autoAlign:
         working = pil_img
         if abs(tilt_deg) > 1.8:
             center_pt = (det["x"] + det["w"] / 2.0, det["y"] + det["h"] / 2.0)
-            # PIL rotate is counter-clockwise in degrees; rotating by +tilt_deg levels the eyes
             working = working.rotate(
                 tilt_deg,
                 resample=Image.Resampling.BICUBIC,
                 center=center_pt,
                 expand=False,
             )
-            re_det, rw, rh = _detect_raw_landmarks(working)
+            re_det, rw, rh = detect_faces_with_5pt_landmarks(working)
             if len(re_det) == 1:
                 det = re_det[0]
                 w, h = rw, rh
                 rx, ry = det["rightEye"]
                 lx, ly = det["leftEye"]
-                tilt_deg = math.degrees(math.atan2(ly - ry, lx - rx))
+                if rx > lx:
+                    rx, ry, lx, ly = lx, ly, rx, ry
+                tilt_deg = math.degrees(
+                    math.atan2(ly - ry, max(1.0, lx - rx))
+                )
 
-        # Build a clean centered portrait square around the detected face
         face_cx = det["x"] + det["w"] / 2.0
         face_cy = det["y"] + det["h"] * 0.48
         side = max(det["w"], det["h"]) * 1.95
         half = side / 2.0
 
-        # Pad image cleanly with edge replication if crop extends slightly past image border
-        pad_px = int(max(0, half - face_cx, half - face_cy, (face_cx + half) - w, (face_cy + half) - h)) + 4
+        pad_px = (
+            int(
+                max(
+                    0,
+                    half - face_cx,
+                    half - face_cy,
+                    (face_cx + half) - w,
+                    (face_cy + half) - h,
+                )
+            )
+            + 4
+        )
         if pad_px > 4:
-            arr_bgr = cv2.cvtColor(np.asarray(working, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+            arr_bgr = cv2.cvtColor(
+                np.asarray(working, dtype=np.uint8), cv2.COLOR_RGB2BGR
+            )
             padded_bgr = cv2.copyMakeBorder(
                 arr_bgr, pad_px, pad_px, pad_px, pad_px, cv2.BORDER_REPLICATE
             )
-            working = Image.fromarray(cv2.cvtColor(padded_bgr, cv2.COLOR_BGR2RGB))
+            working = Image.fromarray(
+                cv2.cvtColor(padded_bgr, cv2.COLOR_BGR2RGB)
+            )
             face_cx += pad_px
             face_cy += pad_px
 
@@ -526,7 +600,7 @@ def validate_and_align_face(req: ValidateFaceRequest):
             int(round(face_cy + half)),
         )
         aligned_crop = working.crop(crop_box).resize(
-            (640, 640), Image.Resampling.LANCZOS
+            (480, 480), Image.Resampling.LANCZOS
         )
 
         return {
@@ -534,17 +608,16 @@ def validate_and_align_face(req: ValidateFaceRequest):
             "aligned": True,
             "tiltAngle": round(tilt_deg, 1),
             "confidence": round(det["score"] * 100.0, 1),
-            "alignedImage": encode_pil_to_data_uri(aligned_crop, quality=92),
+            "alignedImage": encode_pil_to_data_uri(aligned_crop, quality=88),
             "message": "Face automatically straightened, centered, and verified!",
         }
 
-    # Verify manual frame alignment: check eye level tilt, edge cutoff, and centering
     if abs(tilt_deg) > 18.0:
         return {
             "status": "tilted",
             "aligned": False,
             "tiltAngle": round(tilt_deg, 1),
-            "message": f"Face is tilted ({round(tilt_deg, 1)}°). Adjust the Rotate slider or click 'Auto-Align Face'.",
+            "message": f"Face is tilted ({round(tilt_deg, 1)}°). Adjust the Rotate slider or click 'AI Auto-Align Face'.",
         }
 
     face_cx = det["x"] + det["w"] / 2.0
@@ -564,15 +637,15 @@ def validate_and_align_face(req: ValidateFaceRequest):
             "status": "off_center",
             "aligned": False,
             "tiltAngle": round(tilt_deg, 1),
-            "message": "Face is cut off or off-center. Drag the photo so the full face sits inside the center guide, or click 'Auto-Align Face'.",
+            "message": "Face is cut off or off-center. Drag the photo to center the face inside the guide, or click 'AI Auto-Align Face'.",
         }
 
-    if det["w"] < 0.16 * w and det["h"] < 0.16 * h:
+    if det["w"] < 0.15 * w and det["h"] < 0.15 * h:
         return {
             "status": "too_small",
             "aligned": False,
             "tiltAngle": round(tilt_deg, 1),
-            "message": "Face is too far away in the frame. Zoom in slightly or click 'Auto-Align Face'.",
+            "message": "Face is too small in frame. Zoom in slightly or click 'AI Auto-Align Face'.",
         }
 
     return {

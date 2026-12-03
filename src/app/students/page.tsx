@@ -575,7 +575,7 @@ export default function StudentManagementPage() {
           setDeleteError(null);
         }}
         title="Confirm Student Deletion"
-        description="This action permanently removes the student profile, payment records, and attendance from MongoDB."
+        description="This action permanently removes the student profile, payment records, and attendance history."
       >
         <div className="space-y-4">
           {deleteError && (

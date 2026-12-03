@@ -11,6 +11,9 @@ export interface IStudent extends Document {
   registrationDate: string;
   totalCourseFee: number;
   faceEmbedding: number[];
+  faceEmbeddings: number[][];
+  embeddingModel?: string;
+  faceEnrolledAt?: Date;
   faceRegistered: boolean;
   faceConsent: boolean;
   faceSamplesCount: number;
@@ -51,8 +54,11 @@ const StudentSchema = new Schema<IStudent>(
     },
     registrationDate: { type: String, required: true },
     totalCourseFee: { type: Number, required: true, min: 0 },
-    // Security rule: never expose raw biometric face embeddings in standard queries
+    // Security rule: never expose raw biometric face embeddings to the frontend
     faceEmbedding: { type: [Number], default: [], select: false },
+    faceEmbeddings: { type: [[Number]], default: [], select: false },
+    embeddingModel: { type: String, default: "" },
+    faceEnrolledAt: { type: Date },
     faceRegistered: { type: Boolean, default: false },
     faceConsent: { type: Boolean, default: false },
     faceSamplesCount: { type: Number, default: 0 },
@@ -67,6 +73,11 @@ const StudentSchema = new Schema<IStudent>(
   },
   { timestamps: true }
 );
+
+// Ensure hot-reloaded Next.js dev server picks up new schema fields cleanly
+if (mongoose.models.Student && !mongoose.models.Student.schema.path("faceEmbeddings")) {
+  delete mongoose.models.Student;
+}
 
 export const StudentModel: Model<IStudent> =
   mongoose.models.Student || mongoose.model<IStudent>("Student", StudentSchema);

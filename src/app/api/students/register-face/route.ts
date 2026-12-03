@@ -16,7 +16,7 @@ export async function POST(req: NextRequest) {
     const action = body.action === "delete" ? "delete" : "enroll";
 
     const student = await StudentModel.findById(studentDbId).select(
-      "+faceEmbedding"
+      "+faceEmbedding +faceEmbeddings"
     );
     if (!student) {
       return NextResponse.json({ error: "Student not found" }, { status: 404 });
@@ -24,6 +24,9 @@ export async function POST(req: NextRequest) {
 
     if (action === "delete") {
       student.faceEmbedding = [];
+      student.faceEmbeddings = [];
+      student.embeddingModel = "";
+      student.faceEnrolledAt = undefined;
       student.faceRegistered = false;
       student.faceConsent = false;
       student.faceSamplesCount = 0;
@@ -46,53 +49,76 @@ export async function POST(req: NextRequest) {
 
     const previewUrl =
       typeof body.previewUrl === "string" ? body.previewUrl : undefined;
-    const images: string[] = Array.isArray(body.images) ? body.images : [];
+    const images: string[] = Array.isArray(body.images)
+      ? body.images.filter((x: unknown) => typeof x === "string" && x.length > 0)
+      : previewUrl
+      ? [previewUrl]
+      : [];
+
+    if (images.length === 0) {
+      return NextResponse.json(
+        { error: "At least one clear face image is required for enrollment." },
+        { status: 400 }
+      );
+    }
+
     const faceServiceUrl =
       process.env.FACE_SERVICE_URL || "http://127.0.0.1:8000";
 
-    let embeddingSaved = false;
-    let validSamples = Math.max(1, Number(body.samplesCount) || images.length || 1);
-    let aiWarning: string | undefined;
-
-    if (images.length > 0) {
-      try {
-        const aiRes = await fetch(`${faceServiceUrl}/extract-embedding`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ images }),
-          signal: AbortSignal.timeout(15000),
-        });
-
-        if (aiRes.ok) {
-          const aiJson = await aiRes.json();
-          if (aiJson.status === "no_face") {
-            return NextResponse.json(
-              {
-                error:
-                  aiJson.message ||
-                  "No clear face detected in the captured image(s).",
-              },
-              { status: 400 }
-            );
-          }
-          if (Array.isArray(aiJson.embedding) && aiJson.embedding.length > 0) {
-            student.faceEmbedding = aiJson.embedding;
-            validSamples = Number(aiJson.validSamples) || validSamples;
-            embeddingSaved = true;
-          }
-        }
-      } catch {
-        aiWarning =
-          "Python AI service is currently offline (run `npm run ai`). Student profile saved, but face embeddings need the AI service running.";
-      }
+    let aiRes: Response;
+    try {
+      aiRes = await fetch(`${faceServiceUrl}/extract-embedding`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ images }),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch {
+      return NextResponse.json(
+        {
+          error:
+            "Python FastAPI AI service is offline on port 8000. Run `npm run ai` and try again.",
+        },
+        { status: 503 }
+      );
     }
 
+    const aiJson = await aiRes.json();
+    if (
+      !aiRes.ok ||
+      aiJson.status === "no_face" ||
+      !Array.isArray(aiJson.embedding) ||
+      aiJson.embedding.length === 0
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            aiJson.message ||
+            aiJson.detail ||
+            "No clear single face detected in the provided photo(s).",
+        },
+        { status: 400 }
+      );
+    }
+
+    student.faceEmbedding = aiJson.embedding;
+    student.faceEmbeddings = Array.isArray(aiJson.embeddings)
+      ? aiJson.embeddings
+      : [aiJson.embedding];
+    student.embeddingModel = String(
+      aiJson.embeddingModel || "arcface-w600k-mbf-512"
+    );
+    student.faceEnrolledAt = new Date();
     student.faceConsent = true;
-    student.faceRegistered = embeddingSaved || images.length > 0;
-    student.faceSamplesCount = validSamples;
+    student.faceRegistered = true;
+    student.faceSamplesCount =
+      Number(aiJson.validSamples) || student.faceEmbeddings.length;
     if (previewUrl) {
       student.facePreviewUrl = previewUrl;
+    } else if (images[0]) {
+      student.facePreviewUrl = images[0];
     }
+
     await student.save();
 
     await recordAuditLog({
@@ -100,13 +126,14 @@ export async function POST(req: NextRequest) {
       targetType: "Student",
       targetId: studentDbId,
       user,
-      details: `Enrolled biometric face embedding (${validSamples} samples, embeddingSaved=${embeddingSaved}) for ${student.fullName}`,
+      details: `Enrolled ${student.faceSamplesCount} ArcFace 512-D pose embedding(s) for ${student.fullName}`,
     });
 
     return NextResponse.json({
       ok: true,
-      embeddingSaved,
-      warning: aiWarning,
+      embeddingSaved: true,
+      validSamples: student.faceSamplesCount,
+      duplicatesSkipped: aiJson.duplicatesSkipped ?? 0,
       student: {
         id: String(student._id),
         faceRegistered: student.faceRegistered,

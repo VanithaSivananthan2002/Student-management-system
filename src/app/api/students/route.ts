@@ -179,8 +179,71 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const faceConsent = Boolean(body.faceConsent);
+    const faceImages: string[] = Array.isArray(body.faceImages)
+      ? body.faceImages.filter((x: unknown) => typeof x === "string" && x.length > 0)
+      : [];
+
+    let extractedCentroid: number[] = [];
+    let extractedPoseEmbeddings: number[][] = [];
+    let extractedModelId = "";
+    let validFaceSamplesCount = 0;
+
+    // Atomically extract & verify 512-D ArcFace embeddings BEFORE creating the student record
+    if (faceConsent && faceImages.length > 0) {
+      const faceServiceUrl =
+        process.env.FACE_SERVICE_URL || "http://127.0.0.1:8000";
+
+      let aiRes: Response;
+      try {
+        aiRes = await fetch(`${faceServiceUrl}/extract-embedding`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ images: faceImages }),
+          signal: AbortSignal.timeout(15000),
+        });
+      } catch {
+        return NextResponse.json(
+          {
+            error:
+              "Python FastAPI AI service is offline on port 8000. Start it with `npm run ai` to enroll face embeddings, or uncheck Biometric Consent for manual-only registration.",
+          },
+          { status: 503 }
+        );
+      }
+
+      const aiJson = await aiRes.json();
+      if (!aiRes.ok || aiJson.status === "no_face" || !Array.isArray(aiJson.embedding) || aiJson.embedding.length === 0) {
+        return NextResponse.json(
+          {
+            error:
+              aiJson.message ||
+              aiJson.detail ||
+              "Could not detect a clear single face in the captured samples. Please recapture in good lighting.",
+          },
+          { status: 400 }
+        );
+      }
+
+      extractedCentroid = aiJson.embedding;
+      extractedPoseEmbeddings = Array.isArray(aiJson.embeddings)
+        ? aiJson.embeddings
+        : [aiJson.embedding];
+      extractedModelId = String(aiJson.embeddingModel || "arcface-w600k-mbf-512");
+      validFaceSamplesCount = Number(aiJson.validSamples) || extractedPoseEmbeddings.length;
+    }
+
     const studentId = await generateNextStudentId();
     const count = await StudentModel.countDocuments();
+    const isBiometricEnrolled = faceConsent && extractedCentroid.length > 0;
+
+    // Store only one single compact preview thumbnail (never duplicate raw image arrays)
+    const previewThumbnail =
+      isBiometricEnrolled && typeof body.facePreviewUrl === "string"
+        ? body.facePreviewUrl
+        : isBiometricEnrolled && faceImages[0]
+        ? faceImages[0]
+        : undefined;
 
     const createdStudent = await StudentModel.create({
       studentId,
@@ -193,15 +256,14 @@ export async function POST(req: NextRequest) {
       registrationDate,
       totalCourseFee,
       studentStatus: body.studentStatus === "Inactive" ? "Inactive" : "Active",
-      faceConsent: !!body.faceConsent,
-      faceRegistered: !!body.faceConsent && Number(body.faceSamplesCount) > 0,
-      faceSamplesCount: body.faceConsent
-        ? Math.max(0, Number(body.faceSamplesCount) || 0)
-        : 0,
-      facePreviewUrl:
-        body.faceConsent && typeof body.facePreviewUrl === "string"
-          ? body.facePreviewUrl
-          : undefined,
+      faceConsent: isBiometricEnrolled,
+      faceRegistered: isBiometricEnrolled,
+      faceEmbedding: extractedCentroid,
+      faceEmbeddings: extractedPoseEmbeddings,
+      embeddingModel: extractedModelId,
+      faceEnrolledAt: isBiometricEnrolled ? new Date() : undefined,
+      faceSamplesCount: validFaceSamplesCount,
+      facePreviewUrl: previewThumbnail,
       avatarColor: AVATAR_GRADIENTS[count % AVATAR_GRADIENTS.length],
       isDemo: false,
     });

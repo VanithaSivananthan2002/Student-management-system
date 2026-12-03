@@ -35,10 +35,7 @@ export default function DashboardPage() {
     batches,
     payments,
     identificationLogs,
-    currentUser,
-    seedDemoData,
   } = useFaceTrack();
-  const [seeding, setSeeding] = React.useState(false);
 
   // Dynamic Dashboard Statistics
   const stats = useMemo(() => {
@@ -185,19 +182,18 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* Empty MongoDB Atlas Onboarding Banner */}
+      {/* Empty State Onboarding Banner */}
       {students.length === 0 && batches.length === 0 && (
         <div className="rounded-2xl border border-indigo-200 bg-gradient-to-r from-indigo-50 via-white to-blue-50 p-6 shadow-sm">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="text-base font-bold text-slate-900">
-                MongoDB Atlas Connected — Database Ready!
+                Welcome to FaceTrack — Ready to Enroll Students
               </h2>
               <p className="mt-1 text-xs sm:text-sm text-slate-600 max-w-2xl">
-                Your <code>facetrack</code> database currently has 0 records.
-                Create your first real batch and student, or load sample demo
-                records (tagged separately with <code>isDemo: true</code>) to
-                explore charts and workflows immediately.
+                No batches or student profiles have been added yet. Create your
+                first academic batch and enroll your first student to begin
+                tracking attendance and tuition fees.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -207,20 +203,12 @@ export default function DashboardPage() {
               >
                 Create First Batch
               </Link>
-              {currentUser?.role === "Admin" && (
-                <button
-                  type="button"
-                  disabled={seeding}
-                  onClick={async () => {
-                    setSeeding(true);
-                    await seedDemoData();
-                    setSeeding(false);
-                  }}
-                  className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-                >
-                  {seeding ? "Seeding MongoDB..." : "Load Sample Demo Dataset"}
-                </button>
-              )}
+              <Link
+                href="/students/register"
+                className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+              >
+                Register First Student
+              </Link>
             </div>
           </div>
         </div>
