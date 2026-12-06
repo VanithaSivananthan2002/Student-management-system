@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -25,19 +25,12 @@ import {
 } from "lucide-react";
 import { useFaceTrack } from "@/context/FaceTrackContext";
 import { useCameraStream } from "@/hooks/useCameraStream";
+import { useAiServiceStatus } from "@/hooks/useAiServiceStatus";
+import { AiServiceBadge } from "@/components/ui/AiServiceBadge";
 import { formatLKR, getInitials, maskNIC } from "@/lib/utils";
 import { PaymentStatusBadge } from "@/components/ui/Badge";
 import { FacePhotoAlignerModal } from "@/components/ui/FacePhotoAlignerModal";
 import { StudentWithFinancials } from "@/types";
-
-interface AiServiceStatus {
-  online: boolean;
-  modelFile?: string;
-  architecture?: string;
-  embeddingDim?: number;
-  lfwClassesCount?: number;
-  faceDetector?: string;
-}
 
 type RecognitionOutcome =
   | { state: "idle" }
@@ -57,7 +50,8 @@ type RecognitionOutcome =
       cosineSimilarity?: number;
     }
   | { state: "no_face"; reason: string }
-  | { state: "multiple_faces" };
+  | { state: "multiple_faces" }
+  | { state: "service_offline"; reason: string };
 
 export default function IdentifyStudentPage() {
   const {
@@ -89,7 +83,8 @@ export default function IdentifyStudentPage() {
   const [rawImageToAlign, setRawImageToAlign] = useState<string | null>(null);
   const [alignModalOpen, setAlignModalOpen] = useState(false);
 
-  const [aiStatus, setAiStatus] = useState<AiServiceStatus | null>(null);
+  const { health: aiHealth, refreshStatus: refreshAiStatus } =
+    useAiServiceStatus(30_000);
   const [outcome, setOutcome] = useState<RecognitionOutcome>({ state: "idle" });
   const [revealNic, setRevealNic] = useState(false);
   const [attendanceFeedback, setAttendanceFeedback] = useState<{
@@ -98,22 +93,6 @@ export default function IdentifyStudentPage() {
   } | null>(null);
 
   const [manualQuery, setManualQuery] = useState("");
-
-  const checkAiHealth = useCallback(async () => {
-    try {
-      const res = await fetch("/api/face/status", { cache: "no-store" });
-      if (res.ok) {
-        const data = await res.json();
-        setAiStatus(data);
-      }
-    } catch {
-      setAiStatus({ online: false });
-    }
-  }, []);
-
-  useEffect(() => {
-    checkAiHealth();
-  }, [checkAiHealth]);
 
   const handleCaptureFace = async () => {
     const dataUrl = captureFrame(0.92);
@@ -175,7 +154,7 @@ export default function IdentifyStudentPage() {
     setRevealNic(false);
 
     const apiRes = await identifyFaceViaApi(capturedImage, matchThreshold);
-    checkAiHealth();
+    void refreshAiStatus();
 
     if (apiRes.status === "matched" && apiRes.student) {
       setOutcome({
@@ -185,6 +164,13 @@ export default function IdentifyStudentPage() {
         cosineSimilarity: apiRes.cosineSimilarity,
         uncertain: apiRes.uncertain,
         source: "camera",
+      });
+    } else if (apiRes.status === "service_offline") {
+      setOutcome({
+        state: "service_offline",
+        reason:
+          apiRes.message ||
+          "AI face recognition service is offline. Please verify the service is running or use Manual Student Lookup below.",
       });
     } else if (apiRes.status === "multiple_faces") {
       setOutcome({ state: "multiple_faces" });
@@ -273,23 +259,20 @@ export default function IdentifyStudentPage() {
               <ScanFace className="h-3.5 w-3.5" />
               Biometric Classroom Checkpoint
             </span>
-            {aiStatus?.online ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
-                <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-                AI Active: {aiStatus.modelFile || "ArcFace"} (
-                {aiStatus.embeddingDim ?? 512}-D Biometric Engine)
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={checkAiHealth}
-                className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800 ring-1 ring-inset ring-amber-600/20 hover:bg-amber-100"
-              >
-                <span className="h-2 w-2 rounded-full bg-amber-500" />
-                AI Service Offline — Run `npm run ai` (Click to recheck)
-              </button>
-            )}
+            <AiServiceBadge
+              health={aiHealth}
+              onRefresh={refreshAiStatus}
+              showModelDetails
+            />
           </div>
+          {aiHealth.state === "offline" && aiHealth.reason && (
+            <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50/80 px-3.5 py-2 text-xs text-rose-800 max-w-2xl">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-rose-600" />
+              <span>
+                <strong>AI Service Offline:</strong> {aiHealth.reason}
+              </span>
+            </div>
+          )}
           <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
             Identify Student
           </h1>
@@ -655,6 +638,30 @@ export default function IdentifyStudentPage() {
                 <p className="mt-1 text-xs text-slate-500">
                   Verifying similarity score against {matchThreshold}% threshold
                 </p>
+              </div>
+            )}
+
+            {outcome.state === "service_offline" && (
+              <div className="mt-5 rounded-xl border border-rose-200 bg-rose-50/80 p-5">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="h-5 w-5 text-rose-600 shrink-0 mt-0.5" />
+                  <div className="space-y-2">
+                    <h3 className="text-sm font-bold text-rose-900">
+                      AI Service Offline
+                    </h3>
+                    <p className="text-xs leading-relaxed text-rose-800">
+                      {outcome.reason}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void refreshAiStatus()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 transition-colors"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Recheck AI Service
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
 

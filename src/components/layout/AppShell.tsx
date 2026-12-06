@@ -23,6 +23,8 @@ import {
 import { cn, getInitials } from "@/lib/utils";
 import { useFaceTrack } from "@/context/FaceTrackContext";
 import { FaceTrackLogo } from "@/components/ui/FaceTrackLogo";
+import { useAiServiceStatus } from "@/hooks/useAiServiceStatus";
+import { AiServiceBadge } from "@/components/ui/AiServiceBadge";
 
 interface NavItem {
   label: string;
@@ -61,12 +63,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     clearDemoData,
   } = useFaceTrack();
 
+  const isPublicRoute =
+    pathname === "/" || pathname === "/login" || pathname === "/register";
+
+  const { health: aiHealth, refreshStatus: refreshAiStatus } =
+    useAiServiceStatus(30_000, !isPublicRoute && Boolean(currentUser));
+
   // Render public Home (/), Login (/login), and Register (/register) without dashboard sidebar
-  if (
-    pathname === "/" ||
-    pathname === "/login" ||
-    pathname === "/register"
-  ) {
+  if (isPublicRoute) {
     return <>{children}</>;
   }
 
@@ -236,8 +240,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             >
               <Menu className="h-5 w-5" />
             </button>
-            <div className="hidden sm:flex items-center gap-2 text-xs text-slate-500">
-              <span>Currency: Sri Lankan Rupee (LKR / Rs.)</span>
+            <div className="hidden sm:flex items-center gap-2.5 text-xs text-slate-500">
+              <AiServiceBadge health={aiHealth} onRefresh={refreshAiStatus} />
+              <span className="hidden md:inline text-slate-300">·</span>
+              <span className="hidden md:inline">
+                Currency: Sri Lankan Rupee (LKR / Rs.)
+              </span>
             </div>
           </div>
 

@@ -1,0 +1,61 @@
+# Fix AI Service Offline Issue – Student Management System
+
+My deployed Student Management System dashboard displays **"AI Service Offline"**.
+
+The AI service is responsible for face recognition using my Python FastAPI ML service.
+
+Please inspect my existing code and fix this issue completely.
+
+### 1. Investigate the AI Service
+- Check my Python FastAPI application.
+- Check the face recognition model loading process.
+- Check the model file path and whether the trained model is included in deployment.
+- Check whether the FastAPI server starts successfully.
+- Check the AI API endpoint used by my Next.js application.
+
+### 2. Fix API Connectivity
+- Find any localhost URLs used in production.
+- Configure the correct deployed AI service URL using environment variables.
+- Ensure Next.js communicates with the deployed FastAPI service.
+- Fix CORS and API connection errors.
+- Implement a working `/health` endpoint in FastAPI.
+
+### 3. Fix AI Service Status
+- Check the actual AI service health endpoint.
+- Display **AI Service Online** only when the AI service responds successfully and the required model is loaded.
+- Display **AI Service Offline** when the service is genuinely unavailable.
+- Display **Checking...** while checking.
+- Refresh the status automatically every 30 seconds.
+- Display meaningful error messages.
+
+### 4. Deployment Configuration
+Check:
+- Vercel environment variables.
+- Python ML service hosting configuration.
+- FastAPI startup command.
+- Model file deployment.
+- Required Python dependencies.
+- MongoDB Atlas connectivity if required by the AI service.
+
+If the Python ML service is not hosted, prepare it for separate deployment using Render or Railway.
+
+### 5. Test the AI Functionality
+Verify:
+1. AI health endpoint responds successfully.
+2. Trained face recognition model loads.
+3. Student face registration works.
+4. Previously registered students can be identified.
+5. Face recognition works from the deployed website.
+6. AI Service status changes correctly when the service stops and restarts.
+
+### Important Instructions
+- Do not change my existing dashboard design.
+- Do not hardcode AI Service Online.
+- Do not use fake health-check responses.
+- Do not remove existing functionality.
+- Reuse my existing code and model.
+- Identify the root cause before making changes.
+- Make actual code modifications.
+- Explain every modified file and provide exact deployment instructions.
+
+**Final goal:** Fix the AI Service Offline issue and make face recognition work correctly on my deployed Student Management System.

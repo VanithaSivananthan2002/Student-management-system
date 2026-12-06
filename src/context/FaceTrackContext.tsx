@@ -147,11 +147,11 @@ interface FaceTrackContextValue {
     threshold: number
   ) => Promise<{
     status:
-      | "matched"
-      | "no_match"
-      | "no_face"
-      | "multiple_faces"
-      | "service_offline";
+    | "matched"
+    | "no_match"
+    | "no_face"
+    | "multiple_faces"
+    | "service_offline";
     student?: StudentWithFinancials;
     confidence?: number;
     cosineSimilarity?: number;
@@ -233,7 +233,7 @@ export function FaceTrackProvider({ children }: { children: React.ReactNode }) {
         .then((d) => {
           if (d?.user) setCurrentUser(d.user);
         })
-        .catch(() => {});
+        .catch(() => { });
       return;
     }
     refreshAll();
@@ -282,7 +282,7 @@ export function FaceTrackProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
-    await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    await fetch("/api/auth/logout", { method: "POST" }).catch(() => { });
     setCurrentUser(null);
     router.push("/login");
   };

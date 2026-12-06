@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSessionUser } from "@/lib/auth";
+import { formatAiConnectionError, getAiServiceConfig } from "@/lib/ai-service";
 
 export async function POST(req: NextRequest) {
   try {
@@ -19,15 +20,22 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const faceServiceUrl =
-      process.env.FACE_SERVICE_URL || "http://127.0.0.1:8000";
+    const cfg = getAiServiceConfig();
+    if (cfg.misconfiguredInProd || !cfg.baseUrl) {
+      return NextResponse.json({
+        status: "service_offline",
+        aligned: true,
+        message: formatAiConnectionError(null, cfg),
+      });
+    }
 
     try {
-      const res = await fetch(`${faceServiceUrl}/validate-face`, {
+      const res = await fetch(`${cfg.baseUrl}/validate-face`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: cfg.headers,
         body: JSON.stringify({ image, autoAlign }),
-        signal: AbortSignal.timeout(12000),
+        cache: "no-store",
+        signal: AbortSignal.timeout(15000),
       });
 
       if (!res.ok) {
@@ -40,12 +48,11 @@ export async function POST(req: NextRequest) {
 
       const data = await res.json();
       return NextResponse.json(data);
-    } catch {
+    } catch (err) {
       return NextResponse.json({
         status: "service_offline",
         aligned: true,
-        message:
-          "AI service is offline — manual alignment will be applied without landmark check.",
+        message: `${formatAiConnectionError(err, cfg)} Manual crop alignment will be applied.`,
       });
     }
   } catch (err) {

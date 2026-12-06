@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { connectDB } from "@/lib/mongodb";
 import { StudentModel } from "@/models/Student";
 import { getSessionUser, recordAuditLog } from "@/lib/auth";
+import { formatAiConnectionError, getAiServiceConfig } from "@/lib/ai-service";
 
 export async function POST(req: NextRequest) {
   try {
@@ -62,23 +63,26 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const faceServiceUrl =
-      process.env.FACE_SERVICE_URL || "http://127.0.0.1:8000";
+    const cfg = getAiServiceConfig();
+    if (cfg.misconfiguredInProd || !cfg.baseUrl) {
+      return NextResponse.json(
+        { error: formatAiConnectionError(null, cfg) },
+        { status: 503 }
+      );
+    }
 
     let aiRes: Response;
     try {
-      aiRes = await fetch(`${faceServiceUrl}/extract-embedding`, {
+      aiRes = await fetch(`${cfg.baseUrl}/extract-embedding`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: cfg.headers,
         body: JSON.stringify({ images }),
-        signal: AbortSignal.timeout(15000),
+        cache: "no-store",
+        signal: AbortSignal.timeout(25000),
       });
-    } catch {
+    } catch (err) {
       return NextResponse.json(
-        {
-          error:
-            "Python FastAPI AI service is offline on port 8000. Run `npm run ai` and try again.",
-        },
+        { error: formatAiConnectionError(err, cfg) },
         { status: 503 }
       );
     }

@@ -7,6 +7,7 @@ import { IdentificationLogModel } from "@/models/IdentificationLog";
 import { getSessionUser } from "@/lib/auth";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { calculatePaymentSummary } from "@/lib/utils";
+import { formatAiConnectionError, getAiServiceConfig } from "@/lib/ai-service";
 
 export async function POST(req: NextRequest) {
   try {
@@ -37,8 +38,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const faceServiceUrl =
-      process.env.FACE_SERVICE_URL || "http://127.0.0.1:8000";
+    const cfg = getAiServiceConfig();
+    if (cfg.misconfiguredInProd || !cfg.baseUrl) {
+      return NextResponse.json({
+        status: "service_offline",
+        message: formatAiConnectionError(null, cfg),
+      });
+    }
 
     // Gather registered student 512-D ArcFace embeddings server-side only (never exposed to client!)
     const enrolledStudents = await StudentModel.find({
@@ -79,21 +85,32 @@ export async function POST(req: NextRequest) {
 
     let aiResponse: Response;
     try {
-      aiResponse = await fetch(`${faceServiceUrl}/identify`, {
+      aiResponse = await fetch(`${cfg.baseUrl}/identify`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: cfg.headers,
         body: JSON.stringify({
           image,
           threshold: threshold / 100,
           candidates,
         }),
-        signal: AbortSignal.timeout(15000),
+        cache: "no-store",
+        signal: AbortSignal.timeout(25000),
       });
-    } catch {
+    } catch (err) {
+      return NextResponse.json({
+        status: "service_offline",
+        message: formatAiConnectionError(err, cfg),
+      });
+    }
+
+    if (!aiResponse.ok) {
+      const errBody = await aiResponse.json().catch(() => ({}));
       return NextResponse.json({
         status: "service_offline",
         message:
-          "Python FastAPI AI service is offline on port 8000. Start it in a second terminal with `npm run ai`, or use Manual Student Lookup below.",
+          errBody.detail ||
+          errBody.error ||
+          `AI service returned HTTP ${aiResponse.status}.`,
       });
     }
 

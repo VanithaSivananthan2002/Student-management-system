@@ -4,73 +4,74 @@ Production-grade student biometric identification, batch scheduling, attendance 
 
 ---
 
-## 1. Biometric Face Recognition Architecture
+## 1. Architecture Overview
 
-- **Face Detection & 5-Point Landmark Alignment**: OpenCV YuNet (`ai-service/models/face_detection_yunet.onnx`) detects faces, enforces single-face framing, rejects blurry or tilted frames, and applies a 5-point Umeyama similarity transform (`eyes`, `nose`, `mouth corners`) to a canonical `112×112` RGB frame.
-- **Pretrained Metric-Learning Embedding Model**: InsightFace ArcFace MobileFaceNet (`ai-service/models/arcface_w600k_mbf.onnx`, trained on WebFace600K) extracts L2-normalized **`512`-D** face embeddings via `onnxruntime`.
-- **Multi-Pose Persistent MongoDB Enrollment**:
-  - Captures `3–5` clear webcam poses per student while skipping near-duplicate frames.
-  - Stores both the `512`-D L2-normalized centroid (`faceEmbedding`) and per-pose `512`-D vectors (`faceEmbeddings`) atomically inside the `students` document in MongoDB (`select: false` so raw biometric vectors are never exposed to frontend APIs).
-  - Avoids storing duplicate raw capture arrays in MongoDB (retains only one compact thumbnail preview `facePreviewUrl`).
-- **Cross-Day & Multi-Student Identification**:
-  - Hybrid cosine similarity (`0.65 × max_pose_cosine + 0.35 × centroid_cosine`) across all enrolled students in MongoDB.
-  - Calibrated threshold (`75%` UI threshold ≈ `0.40` ArcFace cosine similarity at `1e-4` FAR), second-best margin check, `"Student Not Found"` response when unmatched, and manual staff confirmation before recording attendance (blocking duplicate same-day attendance).
+- **Next.js App (Vercel)**: Hosts the UI, authentication, MongoDB Atlas models (`students`, `batches`, `payments`, `attendance`, `identificationlogs`), and server-side API proxy routes (`/api/face/status`, `/api/face/validate`, `/api/face/identify`, `/api/students`, `/api/students/register-face`).
+- **Python FastAPI ML Service (Render / Railway / Docker)**: Stateless biometric microservice (`ai-service/main.py`) that loads OpenCV YuNet (`face_detection_yunet.onnx`) and Pretrained InsightFace ArcFace (`arcface_w600k_mbf.onnx`, `512`-D). Because Next.js handles all MongoDB Atlas queries server-side, the Python service **does not need `MONGODB_URI`**.
+- **Live Health Monitoring**: `/api/face/status` queries FastAPI `GET /health`, verifies `modelLoaded === true` and `detectorLoaded === true`, displays **Checking...**, **AI Service Online**, or **AI Service Offline**, and auto-refreshes every **30 seconds**.
 
 ---
 
-## 2. Required Packages
+## 2. Production Cloud Deployment Guide (Vercel + Render or Railway)
 
-### Python Packages (`ai-service/requirements.txt`)
-- `fastapi>=0.115.0`
-- `uvicorn>=0.32.0`
-- `onnxruntime>=1.19.0`
-- `opencv-python-headless>=4.10.0`
-- `numpy>=1.26.0`
-- `pillow>=10.4.0`
-- `pydantic>=2.9.0`
+Because **Vercel** only runs Node.js/Next.js serverless functions, the Python FastAPI ML service (`ai-service/`) must be hosted separately on **Render** or **Railway**, and its HTTPS URL set as `FACE_SERVICE_URL` in Vercel.
 
-### Node.js Packages (`package.json`)
-- `next` (`15.5.x`), `react` (`19`), `mongoose`, `bcryptjs`, `jose`, `lucide-react`, `tailwindcss`
+### Step A — Deploy the Python FastAPI AI Service
+
+#### Option 1: Deploy on Render (Recommended — `render.yaml` included)
+1. Push your latest commits (including `render.yaml` and `ai-service/`) to GitHub.
+2. Go to [https://dashboard.render.com](https://dashboard.render.com) → **New +** → **Blueprint** (or **Web Service**).
+3. Connect your GitHub repository (`Student-management-system`).
+4. If creating a **Web Service** manually instead of Blueprint, use:
+   - **Root Directory**: `ai-service`
+   - **Runtime**: `Python 3` (or `Docker`)
+   - **Build Command**: `pip install --upgrade pip && pip install -r requirements.txt`
+   - **Start Command**: `uvicorn main:app --host 0.0.0.0 --port $PORT`
+   - **Health Check Path**: `/health`
+   - **Environment Variables**:
+     - `PYTHON_VERSION` = `3.11.9`
+     - `CORS_ALLOWED_ORIGINS` = `https://your-vercel-domain.vercel.app` *(or `*`)*
+5. Once deployed, open `https://<your-render-service>.onrender.com/health` and confirm it returns:
+   ```json
+   {
+     "status": "ok",
+     "online": true,
+     "modelLoaded": true,
+     "detectorLoaded": true,
+     "embeddingDim": 512
+   }
+   ```
+
+#### Option 2: Deploy on Railway (`ai-service/Dockerfile` & `railway.json` included)
+1. Go to [https://railway.app](https://railway.app) → **New Project** → **Deploy from GitHub repo**.
+2. Select your repository → open **Service Settings** → set **Root Directory** to `ai-service`.
+3. Railway automatically detects `ai-service/Dockerfile` and `ai-service/railway.json` (`/health` healthcheck).
+4. Under **Settings → Networking**, click **Generate Domain** to get your public HTTPS URL (e.g. `https://facetrack-ai-production.up.railway.app`).
 
 ---
 
-## 3. Environment Variables (`.env.local`)
+### Step B — Configure Vercel Environment Variables (Next.js App)
 
-Create or verify `.env.local` in the project root:
+In your **Vercel Project Dashboard** → **Settings** → **Environment Variables**, add the following variables for **Production**, **Preview**, and **Development**:
 
-```env
-# MongoDB Atlas connection string (database: facetrack)
-MONGODB_URI="mongodb+srv://<username>:<password>@<cluster>.mongodb.net/facetrack?retryWrites=true&w=majority"
+| Variable Name | Value | Required |
+| :--- | :--- | :--- |
+| `MONGODB_URI` | `mongodb+srv://<user>:<pass>@<cluster>.mongodb.net/facetrack?retryWrites=true&w=majority` | Yes |
+| `JWT_SECRET` | Strong 32+ character random secret string | Yes |
+| `FACE_SERVICE_URL` | Your deployed Render/Railway HTTPS URL (no trailing slash), e.g. `https://facetrack-ai-service.onrender.com` | **Yes (Fixes AI Service Offline)** |
+| `NEXT_PUBLIC_DEFAULT_MATCH_THRESHOLD` | `0.75` | Optional |
 
-# Secret key (32+ chars) for signing HTTP-only JWT staff session cookies
-JWT_SECRET="your-strong-random-jwt-secret-key"
-
-# Python FastAPI Biometric Microservice URL
-FACE_SERVICE_URL="http://127.0.0.1:8000"
-
-# Default UI recognition confidence threshold (%)
-NEXT_PUBLIC_DEFAULT_MATCH_THRESHOLD="0.75"
-```
+After saving `FACE_SERVICE_URL` in Vercel, go to **Deployments** → click **Redeploy** on the latest deployment so the new environment variable takes effect.
 
 ---
 
-## 4. Installation Commands
+## 3. Running Locally (2 Terminals)
 
+### Installation
 ```powershell
-# 1. Install Node.js dependencies
 npm install
-
-# 2. Install Python AI service dependencies
 python -m pip install -r ai-service/requirements.txt
 ```
-
-Verify that both ONNX model files exist in `ai-service/models/`:
-- `ai-service/models/face_detection_yunet.onnx` (OpenCV YuNet 5-point detector)
-- `ai-service/models/arcface_w600k_mbf.onnx` (Pretrained 512-D ArcFace recognizer)
-
----
-
-## 5. How to Run Both Services (2 Terminals)
 
 ### Terminal 1 — Start Python FastAPI AI Service (Port `8000`)
 ```powershell
@@ -78,21 +79,9 @@ npm run ai
 ```
 *(Equivalent to: `python -m uvicorn main:app --app-dir ai-service --host 127.0.0.1 --port 8000 --reload`)*
 
-Verify health at [http://127.0.0.1:8000/health](http://127.0.0.1:8000/health) — it should report `"status": "ok"`, `"modelFile": "arcface_w600k_mbf.onnx"`, and `"embeddingDim": 512`.
-
 ### Terminal 2 — Start Next.js Web Application (Port `3000`)
 ```powershell
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) in your browser:
-- **Register Student**: `/students/register` — enter student & fee details, capture `3–5` clear face poses, and save atomically to MongoDB.
-- **Identify Student**: `/identify` — capture or upload a face frame, view matched **Name, Student ID, Batch, and Payment Status**, and click **Confirm & Mark Attendance** (duplicate same-day attendance is automatically prevented).
-- **Manual Lookup Fallback**: available directly on `/identify` and `/students` for students without biometric consent.
-
----
-
-## Default Staff Accounts (Auto-Seeded on First Login)
-
-- **Administrator**: `admin@facetrack.lk` / `Admin@123`
-- **Front Desk Staff**: `staff@facetrack.lk` / `Staff@123`
+Open [http://localhost:3000](http://localhost:3000) in your browser.

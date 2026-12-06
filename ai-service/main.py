@@ -1,4 +1,5 @@
 import base64
+from contextlib import asynccontextmanager
 import io
 import math
 import os
@@ -7,14 +8,25 @@ from typing import Any, List, Optional
 import cv2
 import numpy as np
 import onnxruntime as ort  # type: ignore
+import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from PIL import Image, ImageOps
 from pydantic import BaseModel
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-ARCFACE_MODEL_PATH = os.path.join(BASE_DIR, "models", "arcface_w600k_mbf.onnx")
-YUNET_PATH = os.path.join(BASE_DIR, "models", "face_detection_yunet.onnx")
+MODELS_DIR = os.path.join(BASE_DIR, "models")
+ARCFACE_MODEL_PATH = os.path.join(MODELS_DIR, "arcface_w600k_mbf.onnx")
+YUNET_PATH = os.path.join(MODELS_DIR, "face_detection_yunet.onnx")
+
+ARCFACE_FALLBACK_URL = (
+    "https://huggingface.co/WePrompt/buffalo_sc/resolve/main/w600k_mbf.onnx"
+)
+YUNET_FALLBACK_URL = (
+    "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/"
+    "face_detection_yunet_2023mar.onnx"
+)
 
 EMBEDDING_MODEL_ID = "arcface-w600k-mbf-512"
 EMBEDDING_DIM = 512
@@ -32,59 +44,133 @@ ARCFACE_DST_LANDMARKS = np.array(
     dtype=np.float32,
 )
 
-app = FastAPI(
-    title="FaceTrack Biometric Face Recognition Service",
-    description="Pretrained InsightFace ArcFace (w600k_mbf 512-D) + OpenCV YuNet 5-Landmark Alignment",
-    version="2.0.0",
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 ARCFACE_SESSION: Optional[Any] = None
 ARCFACE_INPUT_NAME: str = ""
 ARCFACE_OUTPUT_NAME: str = ""
 FACE_DETECTOR = None
+MODEL_LOADED: bool = False
+DETECTOR_LOADED: bool = False
+MODEL_LOAD_ERROR: Optional[str] = None
 
 
-def load_artifacts() -> None:
-    global ARCFACE_SESSION, ARCFACE_INPUT_NAME, ARCFACE_OUTPUT_NAME, FACE_DETECTOR
+def _ensure_valid_model_file(path: str, min_bytes: int, fallback_url: str, label: str) -> None:
+    """
+    Verifies the ONNX model binary exists on disk and is not a truncated/LFS pointer file.
+    If missing in a cloud container build, downloads it from the official model mirror.
+    """
+    if os.path.exists(path) and os.path.getsize(path) >= min_bytes:
+        return
 
-    if not os.path.exists(ARCFACE_MODEL_PATH):
-        raise FileNotFoundError(
-            f"Pretrained ArcFace ONNX model not found at {ARCFACE_MODEL_PATH}"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    resp = requests.get(fallback_url, timeout=60)
+    resp.raise_for_status()
+    if len(resp.content) < min_bytes:
+        raise RuntimeError(
+            f"Downloaded {label} from {fallback_url} is unexpectedly small ({len(resp.content)} bytes)."
         )
-    if not os.path.exists(YUNET_PATH):
-        raise FileNotFoundError(f"OpenCV YuNet model not found at {YUNET_PATH}")
-
-    ARCFACE_SESSION = ort.InferenceSession(
-        ARCFACE_MODEL_PATH, providers=["CPUExecutionProvider"]
-    )
-    ARCFACE_INPUT_NAME = ARCFACE_SESSION.get_inputs()[0].name
-    ARCFACE_OUTPUT_NAME = ARCFACE_SESSION.get_outputs()[0].name
-
-    FACE_DETECTOR = cv2.FaceDetectorYN_create(
-        YUNET_PATH,
-        "",
-        (320, 320),
-        score_threshold=0.60,
-        nms_threshold=0.3,
-        top_k=10,
-    )
-
-    # Warm up ONNX session so first live camera call executes in <15ms
-    dummy = np.zeros((1, 3, 112, 112), dtype=np.float32)
-    ARCFACE_SESSION.run([ARCFACE_OUTPUT_NAME], {ARCFACE_INPUT_NAME: dummy})
+    with open(path, "wb") as f:
+        f.write(resp.content)
 
 
-@app.on_event("startup")
-def on_startup() -> None:
+def load_artifacts() -> bool:
+    global ARCFACE_SESSION, ARCFACE_INPUT_NAME, ARCFACE_OUTPUT_NAME
+    global FACE_DETECTOR, MODEL_LOADED, DETECTOR_LOADED, MODEL_LOAD_ERROR
+
+    try:
+        _ensure_valid_model_file(
+            ARCFACE_MODEL_PATH,
+            min_bytes=5_000_000,
+            fallback_url=ARCFACE_FALLBACK_URL,
+            label="ArcFace ONNX model (arcface_w600k_mbf.onnx)",
+        )
+        _ensure_valid_model_file(
+            YUNET_PATH,
+            min_bytes=100_000,
+            fallback_url=YUNET_FALLBACK_URL,
+            label="OpenCV YuNet face detector (face_detection_yunet.onnx)",
+        )
+
+        session = ort.InferenceSession(
+            ARCFACE_MODEL_PATH, providers=["CPUExecutionProvider"]
+        )
+        in_name = session.get_inputs()[0].name
+        out_name = session.get_outputs()[0].name
+
+        # Run a live 112x112 warmup inference to verify genuine 512-D tensor output
+        dummy = np.zeros((1, 3, 112, 112), dtype=np.float32)
+        test_out = session.run([out_name], {in_name: dummy})[0]
+        if test_out.shape != (1, EMBEDDING_DIM) or not np.all(np.isfinite(test_out)):
+            raise RuntimeError(
+                f"Unexpected ArcFace output tensor shape: {test_out.shape}"
+            )
+
+        detector = cv2.FaceDetectorYN_create(
+            YUNET_PATH,
+            "",
+            (320, 320),
+            score_threshold=0.60,
+            nms_threshold=0.3,
+            top_k=10,
+        )
+
+        ARCFACE_SESSION = session
+        ARCFACE_INPUT_NAME = in_name
+        ARCFACE_OUTPUT_NAME = out_name
+        FACE_DETECTOR = detector
+        MODEL_LOADED = True
+        DETECTOR_LOADED = True
+        MODEL_LOAD_ERROR = None
+        return True
+    except Exception as exc:
+        MODEL_LOADED = False
+        DETECTOR_LOADED = False
+        ARCFACE_SESSION = None
+        FACE_DETECTOR = None
+        MODEL_LOAD_ERROR = f"{type(exc).__name__}: {exc}"
+        return False
+
+
+def ensure_models_ready() -> None:
+    if not (MODEL_LOADED and DETECTOR_LOADED and ARCFACE_SESSION is not None and FACE_DETECTOR is not None):
+        if not load_artifacts():
+            raise HTTPException(
+                status_code=503,
+                detail=f"Face recognition model is unavailable: {MODEL_LOAD_ERROR or 'Initialization failed'}",
+            )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     load_artifacts()
+    yield
+
+
+app = FastAPI(
+    title="FaceTrack Biometric Face Recognition Service",
+    description="Pretrained InsightFace ArcFace (w600k_mbf 512-D) + OpenCV YuNet 5-Landmark Alignment",
+    version="2.1.0",
+    lifespan=lifespan,
+)
+
+# Configure standards-compliant CORS via CORS_ALLOWED_ORIGINS environment variable
+_raw_origins = os.environ.get("CORS_ALLOWED_ORIGINS", "*").strip()
+if _raw_origins == "*" or not _raw_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+else:
+    _allowed_origins = [o.strip().rstrip("/") for o in _raw_origins.split(",") if o.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_allowed_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 def decode_base64_image(data_uri: str) -> Image.Image:
@@ -111,8 +197,7 @@ def detect_faces_with_5pt_landmarks(pil_img: Image.Image):
     Detects foreground faces using OpenCV YuNet and returns (detections, width, height).
     Each detection dict contains bbox (x, y, w, h), 5 landmarks (5x2 float32), and score.
     """
-    if FACE_DETECTOR is None:
-        load_artifacts()
+    ensure_models_ready()
 
     rgb = np.asarray(pil_img, dtype=np.uint8)
     h, w, _ = rgb.shape
@@ -198,8 +283,7 @@ def align_and_extract_arcface_embedding(
     Applies 5-point similarity affine warp to 112x112 canonical ArcFace coordinates
     and extracts a 512-D L2-normalized biometric face embedding.
     """
-    if ARCFACE_SESSION is None:
-        load_artifacts()
+    ensure_models_ready()
 
     rgb = np.asarray(pil_img, dtype=np.uint8)
     src_pts = detection["landmarks"]
@@ -290,10 +374,48 @@ class ValidateFaceRequest(BaseModel):
     autoAlign: bool = False
 
 
+@app.get("/")
+def root_info():
+    return {
+        "service": "FaceTrack Biometric Face Recognition Service",
+        "version": "2.1.0",
+        "healthEndpoint": "/health",
+    }
+
+
 @app.get("/health")
 def health_check():
+    """
+    Genuine health check endpoint: verifies both the OpenCV YuNet detector
+    and the 512-D ArcFace ONNX model are loaded and operational in memory.
+    """
+    is_ready = bool(
+        MODEL_LOADED
+        and DETECTOR_LOADED
+        and ARCFACE_SESSION is not None
+        and FACE_DETECTOR is not None
+    )
+    if not is_ready:
+        is_ready = load_artifacts()
+
+    if not is_ready:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "error",
+                "online": False,
+                "modelLoaded": MODEL_LOADED,
+                "detectorLoaded": DETECTOR_LOADED,
+                "error": MODEL_LOAD_ERROR
+                or "Required ArcFace / YuNet ONNX model files failed to load.",
+            },
+        )
+
     return {
-        "status": "online",
+        "status": "ok",
+        "online": True,
+        "modelLoaded": True,
+        "detectorLoaded": True,
         "modelFile": "ArcFace (w600k_mbf.onnx)",
         "embeddingModel": EMBEDDING_MODEL_ID,
         "architecture": "MobileFaceNet ArcFace (112x112 5-pt Aligned)",
@@ -655,3 +777,10 @@ def validate_and_align_face(req: ValidateFaceRequest):
         "confidence": round(det["score"] * 100.0, 1),
         "message": f"Face aligned & verified (Tilt: {abs(round(tilt_deg, 1))}° · Confidence: {round(det['score'] * 100.0, 1)}%).",
     }
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.environ.get("PORT", "8000"))
+    uvicorn.run("main:app", host="0.0.0.0", port=port)

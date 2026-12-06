@@ -5,6 +5,7 @@ import { PaymentModel } from "@/models/Payment";
 import { BatchModel } from "@/models/Batch";
 import { getSessionUser, recordAuditLog } from "@/lib/auth";
 import { calculatePaymentSummary, validateSriLankanNIC } from "@/lib/utils";
+import { formatAiConnectionError, getAiServiceConfig } from "@/lib/ai-service";
 
 const AVATAR_GRADIENTS = [
   "from-indigo-600 to-blue-500",
@@ -191,22 +192,29 @@ export async function POST(req: NextRequest) {
 
     // Atomically extract & verify 512-D ArcFace embeddings BEFORE creating the student record
     if (faceConsent && faceImages.length > 0) {
-      const faceServiceUrl =
-        process.env.FACE_SERVICE_URL || "http://127.0.0.1:8000";
+      const cfg = getAiServiceConfig();
+      if (cfg.misconfiguredInProd || !cfg.baseUrl) {
+        return NextResponse.json(
+          {
+            error: `${formatAiConnectionError(null, cfg)} (Or uncheck Biometric Consent for manual-only registration.)`,
+          },
+          { status: 503 }
+        );
+      }
 
       let aiRes: Response;
       try {
-        aiRes = await fetch(`${faceServiceUrl}/extract-embedding`, {
+        aiRes = await fetch(`${cfg.baseUrl}/extract-embedding`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: cfg.headers,
           body: JSON.stringify({ images: faceImages }),
-          signal: AbortSignal.timeout(15000),
+          cache: "no-store",
+          signal: AbortSignal.timeout(25000),
         });
-      } catch {
+      } catch (err) {
         return NextResponse.json(
           {
-            error:
-              "Python FastAPI AI service is offline on port 8000. Start it with `npm run ai` to enroll face embeddings, or uncheck Biometric Consent for manual-only registration.",
+            error: `${formatAiConnectionError(err, cfg)} (Or uncheck Biometric Consent for manual-only registration.)`,
           },
           { status: 503 }
         );
