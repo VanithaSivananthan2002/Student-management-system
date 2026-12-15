@@ -20,11 +20,19 @@ if (!global.mongooseCache) {
 }
 
 export async function connectDB(): Promise<typeof mongoose> {
-  const MONGODB_URI = process.env.MONGODB_URI;
+  const MONGODB_URI = (
+    process.env.MONGODB_URI ||
+    process.env.MONGO_URI ||
+    process.env.DATABASE_URL ||
+    ""
+  ).trim();
 
   if (!MONGODB_URI) {
+    const isVercel = Boolean(process.env.VERCEL);
     throw new Error(
-      "MONGODB_URI is not defined. Please configure MONGODB_URI inside .env.local."
+      isVercel
+        ? "MONGODB_URI is not defined on Vercel. Because .env.local is ignored by Git for security, open Vercel Dashboard -> Project Settings -> Environment Variables, add MONGODB_URI, JWT_SECRET, and FACE_SERVICE_URL, then click Redeploy."
+        : "MONGODB_URI is not defined. Please configure MONGODB_URI inside .env.local and restart `npm run dev` from the project root."
     );
   }
 

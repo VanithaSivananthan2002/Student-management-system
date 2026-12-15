@@ -1,0 +1,21 @@
+I have deployed my Student Management System frontend to Vercel, but the Identify Student page shows "AI Service Offline".
+
+The error says:
+FACE_SERVICE_URL is not configured in Vercel Environment Variables (or points to localhost).
+
+Please investigate and fix the AI service integration.
+
+Requirements:
+
+1. Check the frontend API configuration and locate where FACE_SERVICE_URL is used.
+2. Ensure the application uses the production FACE_SERVICE_URL environment variable.
+3. Remove any hardcoded localhost URLs from production configuration.
+4. Check the FastAPI backend endpoints and ensure they match the frontend API requests.
+5. Check CORS configuration for the deployed Vercel domain.
+6. Add proper connection error handling and meaningful error messages.
+7. Ensure the face recognition API can receive uploaded images and return student identification results.
+8. Do not break existing student registration, MongoDB storage, attendance, or dashboard functionality.
+9. Do not display "AI Service Online" unless the backend health endpoint responds successfully.
+10. Provide clear instructions for deploying the FastAPI backend and configuring FACE_SERVICE_URL in Vercel.
+
+Important: Do not replace the actual face recognition functionality with dummy responses or mock data.
